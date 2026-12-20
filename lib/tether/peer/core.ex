@@ -77,6 +77,14 @@ defmodule Tether.Peer.Core do
   #   * `{:handled, seq, complaint}`, `{:inbox_exit, reason}`: the inbox.
   #   * `{:refused, :reply, reason}`: a caller could not decode its reply.
   #   * `{:gone, tag}`: a process monitored under `tag` is gone.
+  #   * A stream's (revision 6, `Tether.Streams`): requests
+  #     `{:stream_open, bytes, by}`, `{:stream_send, id, conn, bytes, by}`,
+  #     `{:stream_recv, id, conn, by}`, `{:stream_close, id, conn}`,
+  #     `{:stream_reset, id, conn, reason}` and `{:stream_owner, id, conn,
+  #     pid}`; and `{:stream_timeout, conn, what, id}`,
+  #     `{:stream_owner_down, conn, id, reason}`, `{:stream_decided, conn,
+  #     id, {:accept, pid} | {:refuse, bytes}}`, `{:stream_handler_down,
+  #     conn, id}`, `{:stream_over_budget, conn, id}`.
   #
   # ## Effects
   #
@@ -96,7 +104,11 @@ defmodule Tether.Peer.Core do
   # id; answered `{:registered, result, now}`), `:open_writer` (the writer
   # alone), `:kill_connector`, `{:log, level, text}`,
   # `{:telemetry, event, meta, args}`, `:stop_soon`, `{:stop, reason}`,
-  # `{:drain, ms}`, `{:flush, ms}`.
+  # `{:drain, ms}`, `{:flush, ms}`. A stream's: `{:send_stream, id, data,
+  # size}` (bytes for the writer to send in the stream's turn),
+  # `{:start_stream_handler, conn, id, open, window}`,
+  # `{:kill_stream_handler, conn, id}`, `{:stream_gone, conn, id}`,
+  # `{:stream_tell, pid, conn, id, {:closed, why}}`.
   #
   # ## Where it is
   #

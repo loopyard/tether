@@ -47,6 +47,13 @@ defmodule Tether.Peer do
   #                        between them: Tether.Peer.Writer)
   #                        {:ack, seq}
   #                        {:ping | :pong, sent, handled}
+  #                        from revision 6, a stream (Tether.Stream, its
+  #                        rules Tether.Streams, docs/wire.md):
+  #                        {:open, id, open, window}
+  #                        {:accept, id, window} | {:refuse, id, reason}
+  #                        {:bytes, id, bytes}  (at most 64 KB; one stream's
+  #                        go in order, others' between them)
+  #                        {:credit, id, n}  {:end, id}  {:reset, id, reason}
   #     server -> client   {:replaced, proof} (another connection took this identity;
   #                        the client backs off and dials again as the same
   #                        run, which is refused :replaced while the id is

@@ -38,7 +38,7 @@ defmodule Tether.MixProject do
         # Only what an application calls or configures is published; every
         # other module is `@moduledoc false`.
         groups_for_modules: [
-          Talking: [Tether, Tether.Handler, :tether],
+          Talking: [Tether, Tether.Handler, Tether.Stream, Tether.Stream.Error, :tether],
           Processes: [Tether.Client, Tether.Listener],
           Links: [
             Tether.Transport,
@@ -69,6 +69,7 @@ defmodule Tether.MixProject do
           "Tether.Peer",
           "Tether.Peer.Core",
           "Tether.Running",
+          "Tether.Streams",
           "Tether.Transport.Memory",
           "Tether.Watch"
         ]
