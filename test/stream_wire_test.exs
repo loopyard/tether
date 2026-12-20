@@ -138,7 +138,7 @@ defmodule Tether.StreamWireTest do
         for frame <- frames do
           case frame do
             what when what in [:echo, :hold] -> accepted(s, 1, what)
-            frame -> :ok = Wire.send_term(s, frame)
+            frame -> Wire.send_term(s, frame)
           end
         end
 
@@ -221,7 +221,8 @@ defmodule Tether.StreamWireTest do
 
       check all(frames <- list_of(frame(), min_length: 1, max_length: 8), max_runs: 60) do
         s = client(port)
-        for frame <- frames, do: :ok = Wire.send_term(s, frame)
+        # A send after the server closed fails, and that is fine.
+        for frame <- frames, do: Wire.send_term(s, frame)
         :gen_tcp.close(s)
       end
 

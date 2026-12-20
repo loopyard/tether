@@ -209,7 +209,7 @@ defmodule Tether.Streams do
        %{
          stream
          | room: stream.room - n,
-           unread: [stream.unread | bytes],
+           unread: [stream.unread, bytes],
            unread_bytes: stream.unread_bytes + n,
            bytes_in: stream.bytes_in + n
        }}
