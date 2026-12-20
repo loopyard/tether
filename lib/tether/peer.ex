@@ -226,6 +226,7 @@ defmodule Tether.Peer do
       Core.new(%{
         role: role,
         name: opts.protocol,
+        secret: Handshake.secrets(opts) != [nil],
         handler: opts.handler,
         assigns: opts.assigns,
         now: now(),
@@ -904,6 +905,7 @@ defmodule Tether.Peer do
     do: if(binary in hidden, do: :redacted, else: binary)
 
   defp scrub({key, _value}, _hidden) when key in @secret_keys, do: {key, :redacted}
+  defp scrub({:socket, socket}, _hidden), do: {:socket, socket_keys(socket)}
 
   defp scrub(tuple, hidden) when is_tuple(tuple),
     do: tuple |> Tuple.to_list() |> Enum.map(&scrub(&1, hidden)) |> List.to_tuple()
@@ -915,6 +917,7 @@ defmodule Tether.Peer do
       :maps.map(
         fn
           key, _value when key in @secret_keys -> :redacted
+          :socket, socket -> socket_keys(socket)
           :__struct__, struct -> struct
           _key, value -> scrub(value, hidden)
         end,
@@ -922,6 +925,17 @@ defmodule Tether.Peer do
       )
 
   defp scrub(other, _hidden), do: other
+
+  # What `socket:` holds can be a key (`key:`, `password:`, `certs_keys:`):
+  # which options were given is shown, and none of their values.
+  defp socket_keys(socket) when is_list(socket),
+    do:
+      for(
+        option <- socket,
+        do: if(is_tuple(option), do: {elem(option, 0), :redacted}, else: option)
+      )
+
+  defp socket_keys(_socket), do: :redacted
 
   # However this peer ends, whoever watches it hears so, and every
   # process of its goes with it (a `:normal` exit doesn't take linked

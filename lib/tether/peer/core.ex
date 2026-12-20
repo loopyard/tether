@@ -136,6 +136,7 @@ defmodule Tether.Peer.Core do
 
   @typedoc "What `new/1` takes: who this end is, its limits and its times."
   @type config :: %{
+          optional(:secret) => boolean(),
           role: :client | :server,
           name: term(),
           handler: module() | nil,
@@ -169,6 +170,10 @@ defmodule Tether.Peer.Core do
     %{
       role: config.role,
       name: config.name,
+      # Whether this side proves a secret in the handshake: what a
+      # refusal says to check depends on it.
+      # A config that doesn't say (a model's, a trace's) has one.
+      secret: Map.get(config, :secret, true),
       handler: config.handler,
       limits:
         Map.take(config, [
@@ -1417,11 +1422,19 @@ defmodule Tether.Peer.Core do
   defp lasting({:refused, :wrong_protocol}, core),
     do: {:wrong_protocol, "the server does not speak the protocol #{inspect(core.name)}"}
 
-  defp lasting({:refused, :not_allowed}, _core),
+  # Said of how this side was configured: a side with no secret proves
+  # nothing in the handshake, so it is not told to check one.
+  defp lasting({:refused, :not_allowed}, %{secret: true}),
     do:
       {:not_allowed,
        "the server did not accept this side's proof, or its authenticate: refused " <>
-         "this side's hello. Check the secret, and what the server expects"}
+         "this side's hello. Check the secret, and what the server's authenticate: expects"}
+
+  defp lasting({:refused, :not_allowed}, _core),
+    do:
+      {:not_allowed,
+       "the server's authenticate: refused this side's hello, or the server expects a " <>
+         "secret: and this side has none. Check what the server expects"}
 
   defp lasting({:refused, :not_a_term}, _core),
     do:

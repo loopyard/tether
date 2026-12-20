@@ -327,7 +327,7 @@ defmodule Tether.Transport.TLS do
         )
 
     # Every versions: given, since :ssl takes the last and Keyword.get the first.
-    asked = Keyword.get_values(Options.socket(opts), :versions)
+    asked = for {:versions, versions} <- Options.socket(opts), do: versions
 
     if Enum.any?(asked, &(&1 != [:"tlsv1.3"])),
       do: raise(ArgumentError, "Tether speaks TLS 1.3 only; socket: asks for #{inspect(asked)}")

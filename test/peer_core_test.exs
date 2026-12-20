@@ -1022,6 +1022,21 @@ defmodule Tether.PeerCoreTest do
       end
     end
 
+    # #96: a side with certificates and no secret was told to check the
+    # secret.
+    test "a refused proof names the secret only to a side that has one" do
+      for {secret?, said, unsaid} <- [
+            {true, "Check the secret", "has none"},
+            {false, "expects a secret: and this side has none", "Check the secret"}
+          ] do
+        {core, _} = Core.handle(new(:client, secret: secret?), :start)
+        {_, effects} = Core.handle(core, {:not_connected, {:refused, :not_allowed}})
+        assert [{:log, :warning, text}, {:start_timer, :connect, _}] = effects
+        assert text =~ said
+        refute text =~ unsaid
+      end
+    end
+
     test "a failure that a redial may fix is said at debug" do
       {core, _} = Core.handle(new(:client), :start)
       {_, effects} = Core.handle(core, {:not_connected, :econnrefused})

@@ -457,8 +457,9 @@ defmodule Tether.Options do
   @public for {key, spec} <- @schema, !spec[:internal], do: key
   @specs Map.new(@schema)
 
-  # `inspect/1` of it never shows a secret or a key.
-  @derive {Inspect, except: [:secret, :identity]}
+  # `inspect/1` of it never shows a secret or a key, nor what `socket:`
+  # holds, which can be a key too.
+  @derive {Inspect, except: [:secret, :identity, :socket]}
   defstruct @keys ++ [link: []]
 
   @typedoc """
@@ -823,8 +824,27 @@ defmodule Tether.Options do
     unless is_map(value), do: bad!(key, value, "a map")
   end
 
+  # Socket options can hold key material (`key:`, `password:`), so what
+  # is wrong is said by place and kind, never by value: a list printed in
+  # an error is a list printed in a crash report.
   defp check!(key, :keyword, value) do
-    unless is_list(value), do: raise(ArgumentError, "#{key}: must be a list of socket options")
+    what = "a list of socket options, each {key, value} with an atom key, or an atom"
+
+    unless is_list(value) and List.improper?(value) == false,
+      do: raise(ArgumentError, "#{key}: must be #{what}, got a #{kind(value)}")
+
+    value
+    |> Enum.with_index(1)
+    |> Enum.each(fn
+      {{option, _value}, _at} when is_atom(option) ->
+        :ok
+
+      {option, _at} when is_atom(option) ->
+        :ok
+
+      {other, at} ->
+        raise ArgumentError, "#{key}: must be #{what}; item #{at} is a #{kind(other)}"
+    end)
   end
 
   defp check!(key, :boolean, value) do

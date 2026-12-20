@@ -222,7 +222,18 @@ defmodule Tether.Transport do
   defp wrap({:ok, socket}, mod, kind),
     do: {:ok, %__MODULE__{mod: mod, kind: kind, socket: socket}}
 
-  defp wrap({:error, _} = error, _mod, _kind), do: error
+  defp wrap({:error, reason}, _mod, _kind), do: {:error, redact(reason)}
+
+  @doc """
+  A reason a link gave, fit to log, to keep in `Tether.info/1` and to
+  return from a start: `:ssl` says which of its options it refused with
+  the value it was given (`{:options, {:key, ...}}`), and a value in
+  `socket:` can be a key. The option is named; its value is not kept.
+  """
+  @spec redact(reason()) :: reason()
+  def redact({:options, {option, _value}}) when is_atom(option), do: {:options, option}
+  def redact({:options, _detail}), do: {:options, :redacted}
+  def redact(reason), do: reason
 
   @doc """
   Dial: `address:` in this BEAM for `:memory`, `path:` on this machine for

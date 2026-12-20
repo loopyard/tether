@@ -508,7 +508,7 @@ defmodule Tether.Listener.Registrar do
   def format_status(status) do
     Map.new(status, fn
       {:state, %{peer: peer, listen: listen} = state} ->
-        peer = %{peer | secret: :redacted, identity: :redacted}
+        peer = %{peer | secret: :redacted, identity: :redacted, socket: :redacted}
         {:state, %{state | peer: peer, listen: redact_listen(listen)}}
 
       other ->
