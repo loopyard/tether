@@ -2,7 +2,8 @@ defmodule Tether.Transport.TLS do
   @moduledoc """
   `transport: :tls`: TLS between machines, always, LAN included.
 
-  TLS encrypts, and the certificate says who the server is (checked
+  TLS encrypts. Who the server is comes from the `secret:`, from
+  `identity:`, or from a certificate you check in `socket:` (then
   against the name dialled, not the address). It is TLS 1.3 only: what
   ties a handshake to its TLS session (`binding/1`) is keying material
   exported from it (RFC 5705), and under TLS 1.2 without the extended
@@ -332,7 +333,7 @@ defmodule Tether.Transport.TLS do
     if Enum.any?(asked, &(&1 != [:"tlsv1.3"])),
       do: raise(ArgumentError, "Tether speaks TLS 1.3 only; socket: asks for #{inspect(asked)}")
 
-    unless identity != nil or secret?(Keyword.get(opts, :secret)) or
+    unless identity != nil or Options.secret?(Keyword.get(opts, :secret)) or
              Keyword.get(opts, :anyone) == true or checks?(Options.socket(opts), role),
            do:
              raise(
@@ -356,25 +357,23 @@ defmodule Tether.Transport.TLS do
 
   # Whether TLS itself checks the other end's certificate against an
   # authority given: a listener asks every client for one, and a client
-  # checks the server's, with no verify_fun of its own that could take
-  # anything.
+  # checks the server's against the name dialed. Neither has a
+  # verify_fun of its own, which could take anything.
   defp checks?(socket, :server) do
     Keyword.get(socket, :verify) == :verify_peer and
-      Keyword.get(socket, :fail_if_no_peer_cert) == true and authority?(socket)
+      Keyword.get(socket, :fail_if_no_peer_cert) == true and authority?(socket) and
+      not Keyword.has_key?(socket, :verify_fun)
   end
 
   defp checks?(socket, :client) do
     authority?(socket) and Keyword.get(socket, :verify, :verify_peer) == :verify_peer and
-      not Keyword.has_key?(socket, :verify_fun)
+      not Keyword.has_key?(socket, :verify_fun) and
+      not Keyword.has_key?(socket, :customize_hostname_check) and
+      Keyword.get(socket, :server_name_indication) != :disable
   end
 
   defp authority?(socket),
     do: Keyword.has_key?(socket, :cacertfile) or Keyword.has_key?(socket, :cacerts)
-
-  # A secret, or a list of them with no gap in it: a nil there would be
-  # no secret at all for whoever it fell to.
-  defp secret?([_ | _] = secrets), do: Enum.all?(secrets, &is_binary/1)
-  defp secret?(secret), do: is_binary(secret)
 
   defp identity!(%{certificate: certificate, key: key, authority: root}, opts, role)
        when is_binary(certificate) and is_binary(key) and (is_binary(root) or is_list(root)) do

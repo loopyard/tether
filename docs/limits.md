@@ -11,7 +11,7 @@ Tether.call(hq, {:upload, huge})
 #=> {:error, {:invalid, :too_big}}
 ```
 
-A peer that sends a bigger frame anyway is not trusted further: the connection is closed. The length on the wire is 32 bits, so no setting goes past 4 GB, and nothing near that is sensible.
+A peer that sends a bigger frame anyway is not trusted further: the connection is closed. The length on the wire is 32 bits, so a setting of 4 GB or more is refused, and nothing near that is sensible.
 
 You can raise it. Loopyard runs with 96 MB. Since a message over 64 KB goes in 64 KB parts, a big one no longer holds up the small calls, pings and acknowledgements behind it. But it still costs memory: the sender holds the term and its encoding, the receiver holds the bytes and then the decoded term, so a 96 MB message is a few hundred MB across the two machines while it is in flight.
 
@@ -48,28 +48,6 @@ Measured on a loaded laptop over loopback TCP, so treat them as rough:
 
 ## Every bound
 
-Per connection unless it says otherwise. "Busy" means `{:error, :busy}` on this side, or `{:error, {:remote, :busy}}` when the other side turned it away: in both cases the handler did not run.
-
-| Option | Default | At the bound |
-|---|---|---|
-| `max_frame_bytes` | 1 MB | a bigger message is refused before it is sent (`{:invalid, :too_big}`); a bigger frame from the other side closes the connection |
-| `max_hello_bytes` | 64 KB | the largest frame before the handshake is done; a bigger one closes it |
-| `max_calls` | 100 | calls from the other side handled at once; past it, busy |
-| `max_call_bytes` | 16 MB, or `max_frame_bytes` if more | bytes of calls being handled at once; past it, busy |
-| `max_waiting` | 10,000 | your calls and `sync/2`s waiting for answers; past it, busy |
-| `max_casts` | 1,000 | casts sent and not yet handled by the other side; past it, `cast/3` says busy |
-| `max_cast_bytes` | 16 MB, or `max_frame_bytes` if more | the same, in bytes; a peer that goes past twice it is closed as `:overloaded` |
-| `max_send_queue_bytes` | 8 MB, or `max_frame_bytes` if more | bytes waiting to be written; past it, busy |
-| `max_listener_bytes` | 1 GB, or `max_call_bytes` + `max_cast_bytes` if more | across a listener: calls being handled and casts not yet handled, from every connection; a call past it is busy, a cast past it closes its connection as `:overloaded` |
-| `max_peers` | 1,000 | connections a listener holds; one more is turned away |
-| `max_peers_per_address` | `max_peers` | connections from one address |
-| `max_handshakes` | 100 | handshakes in progress at once on a listener |
-| `handshake_timeout` | 10 s | a handshake not done by then is closed |
-| `call_handler_timeout` | 60 s | a call handler still running is stopped, and its caller told |
-| `cast_handler_timeout` | 60 s | a cast handler still running ends the connection as `:stuck` |
-| `heartbeat_ms` / `dead_after_ms` | 15 s / 45 s | a connection that hears nothing, not even part of a frame, for `dead_after_ms` is closed |
-| `send_timeout` | `dead_after_ms` | a write the other side won't read is given up on, and the connection closed |
-| Messages in parts | 64 at once each way | 64 KB parts; more than 64 big messages arriving at once closes the connection |
-| Nesting | 16 deep | a message nested deeper is refused as not plain data |
+Every limit, its default and what happens at it is one table: [limits, and what happens at each](operations.md#limits-and-what-happens-at-each).
 
 A decoded message can be bigger than its bytes: at most about 16 times, for a list of empty lists. Compressed frames are refused. [operations.md](operations.md) adds these up into what one connection and one listener can be made to hold, and how to size them for a machine.

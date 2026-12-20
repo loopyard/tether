@@ -329,6 +329,47 @@ defmodule Tether.TlsTest do
                end)
     end
 
+    # Checked against the authority and not against the name dialed, any
+    # certificate that authority issued would pass as the server.
+    test "a client that checks the authority but not the server's name is refused" do
+      for unnamed <- [
+            [server_name_indication: :disable],
+            [customize_hostname_check: [match_fun: fn _, _ -> true end]]
+          ] do
+        assert {:argument, message} =
+                 start_error(fn ->
+                   Tether.connect(
+                     protocol: "greeting",
+                     host: "127.0.0.1",
+                     port: 1,
+                     socket: [cacertfile: "#{@tls}/ca.pem"] ++ unnamed
+                   )
+                 end)
+
+        assert message =~ "anyone: true"
+      end
+    end
+
+    test "a listener that asks for client certificates and takes any (its own verify_fun) is refused" do
+      assert {:argument, message} =
+               start_error(fn ->
+                 Tether.listen(
+                   protocol: "greeting",
+                   port: 0,
+                   socket: [
+                     certfile: "#{@tls}/cert.pem",
+                     keyfile: "#{@tls}/key.pem",
+                     cacertfile: "#{@tls}/ca.pem",
+                     verify: :verify_peer,
+                     fail_if_no_peer_cert: true,
+                     verify_fun: {fn _, _, s -> {:valid, s} end, nil}
+                   ]
+                 )
+               end)
+
+      assert message =~ "anyone: true"
+    end
+
     test "what does authenticate starts: client certificates asked for, a CA to check, anyone: true" do
       assert {:started, l} =
                start_error(fn ->

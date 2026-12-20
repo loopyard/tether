@@ -16,6 +16,8 @@ defmodule Tether.Application do
   # time works out whether a path is free.
   @impl true
   def start(_type, _args) do
+    Tether.Callback.setup()
+
     Supervisor.start_link(
       [
         Tether.Transport.Lock,

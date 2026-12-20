@@ -89,8 +89,8 @@ defmodule Tether.DocsTest do
   defp why(other), do: inspect(other)
 
   describe "a sample starts as written" do
-    # README: the shop dials headquarters over TLS, checking its
-    # certificate against a CA, with a secret.
+    # README: the shop dials headquarters with a secret and no
+    # transport:, so over TLS.
     test "README: the shop dials headquarters as written" do
       result =
         start_quietly(Tether.Peer,
@@ -98,10 +98,9 @@ defmodule Tether.DocsTest do
           handler: Coffee.Shop,
           host: "hq.example",
           port: 4100,
-          transport: :tls,
-          socket: [cacertfile: "ca.pem"],
           secret: @secret,
-          hello: %{shop: "Main Street"}
+          hello: %{shop: "Main Street"},
+          assigns: %{till: self()}
         )
 
       assert result == :started, "README's connect is refused: #{why(result)}"
@@ -123,8 +122,8 @@ defmodule Tether.DocsTest do
       assert result == :started, "the moduledoc's connect raises: #{why(result)}"
     end
 
-    # docs/guide.md: the relay dials the mothership over plain TCP to a
-    # name off loopback, saying the network encrypts it.
+    # docs/guide.md: the relay dials the mothership by a name off
+    # loopback, with a secret and no transport:, so over TLS.
     test "guide: the relay's child spec starts as written" do
       result =
         start_quietly(Tether.Peer,
@@ -132,19 +131,15 @@ defmodule Tether.DocsTest do
           handler: Relay.Handler,
           host: "mothership.internal",
           port: 4900,
-          transport: :tcp,
-          anyone: true,
-          network_encrypts: true,
           secret: @secret,
           hello: %{node: "machine-1", region: "sjc"}
         )
 
-      refute match?({:error, {%ArgumentError{message: "plain TCP" <> _}, _}}, result),
-             "guide.md's dialing child spec is refused as plaintext"
+      assert result == :started, "guide.md's dialing child spec is refused: #{why(result)}"
     end
 
-    # docs/guide.md: the mothership listens over plain TCP on a name off
-    # loopback, saying the network encrypts it.
+    # docs/guide.md: the mothership listens on a name off loopback, with
+    # a secret and no transport:, so over TLS.
     test "guide: the mothership's listener starts as written" do
       result =
         start_quietly(Tether.Listener,
@@ -152,15 +147,12 @@ defmodule Tether.DocsTest do
           handler: Mothership.Handler,
           port: 0,
           ip: "fly-local-6pn",
-          transport: :tcp,
-          anyone: true,
-          network_encrypts: true,
           secret: @secret,
           authenticate: fn hello -> {:ok, hello.node} end
         )
 
-      refute match?({:error, {%ArgumentError{message: "plain TCP" <> _}, _}}, result),
-             "guide.md's listener child spec is refused as plaintext"
+      refute match?({:error, {%ArgumentError{}, _}}, result),
+             "guide.md's listener child spec is refused: #{why(result)}"
     end
   end
 end

@@ -87,9 +87,7 @@ defmodule Tether.Handshake do
   # that says which end is the older (`:no_common_revision`). Nothing
   # proves that refusal: nothing was agreed to prove it with, it is a
   # failed dial like any other, and the sentence is made on the client
-  # from a few bounded integers, never from text the other end sent. A
-  # hello of revision 4's form or older (an integer where the revisions
-  # are) is refused the bare `:handshake` those revisions know. A wrong
+  # from a few bounded integers, never from text the other end sent. A wrong
   # name is refused `:wrong_protocol`, and a client with no version the
   # server speaks `{:refused, :no_common_version, versions}`, the server's
   # own, which the client turns into a sentence the same way.
@@ -717,14 +715,8 @@ defmodule Tether.Handshake do
           :error -> {:error, :not_a_hello}
         end
 
-      # Revision 4's hello and those before it said one revision, as an
-      # integer: told :handshake, bare, as those revisions know it,
-      # whatever follows.
       :error ->
-        case head(frame, 2..8, [{:atom, :hello}, :int]) do
-          {:ok, _arity, _} -> {:error, :handshake}
-          :error -> {:error, :not_a_hello}
-        end
+        {:error, :not_a_hello}
     end
   end
 

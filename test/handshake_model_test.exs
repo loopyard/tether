@@ -1396,24 +1396,6 @@ defmodule Tether.HandshakeModelTest do
       end
     end
 
-    test "a hello of revision 4's form, one revision as an integer, is told :handshake as revision 4 knows it" do
-      for old <- [
-            {:hello, 4, "demo", :crypto.strong_rand_bytes(16), :crypto.strong_rand_bytes(32)},
-            {:hello, 3, "demo", "print"},
-            {:hello, 2}
-          ] do
-        {{client, server}, _} =
-          pair(
-            <<>>,
-            by_hand_client(fn _t, bytes -> {nil, bytes} end, {1, 1}, [1], hello: fn _ -> old end),
-            real_server(%{}, secret: @secret)
-          )
-
-        assert server == {:refuse, {:refused, :handshake}, :handshake}
-        assert client == {:refused, {:refused, :handshake}}
-      end
-    end
-
     test "a hello with a later revision's fields after this one's is read as far as this revision goes" do
       # A client that speaks 5 and a later revision whose hello has two
       # more fields: this server picks 5, reads 5's six fields and proves

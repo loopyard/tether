@@ -732,12 +732,12 @@ defmodule Tether.HandshakeTest do
       end
     end
 
-    test "revision 4's hello, a contract's name and fingerprint, is refused :handshake" do
+    test "revision 4's hello, one revision as an integer, is no hello" do
       {_l, port} = listen(protocol: "gaps")
       s = Wire.open(port)
       first = {:hello, 4, "gaps", :crypto.strong_rand_bytes(16), :crypto.strong_rand_bytes(32)}
       :ok = Wire.send_term(s, first)
-      assert {:ok, {:refused, :handshake}} = Wire.recv_term(s)
+      assert {:ok, {:refused, :not_a_hello}} = Wire.recv_term(s)
       :gen_tcp.close(s)
     end
 
@@ -1278,7 +1278,7 @@ defmodule Tether.HandshakeTest do
       # than any other refusal; never :not_a_term.
       refute :not_a_term in reasons
       # Each kind of refusal was reached.
-      for reason <- [:not_a_hello, :handshake, :wrong_protocol, :no_common_version, :compressed],
+      for reason <- [:not_a_hello, :wrong_protocol, :no_common_version, :compressed],
           do: assert(reason in reasons, "#{reason} not among #{inspect(reasons)}")
 
       refute log =~ "terminating"

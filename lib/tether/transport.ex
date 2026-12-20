@@ -57,7 +57,7 @@ defmodule Tether.Transport do
   refused). Peers dial a custom link with `host:` and `port:`.
   """
 
-  alias Tether.Transport.{InMemory, Local, Memory, Options, TCP, TLS}
+  alias Tether.Transport.{InMemory, Local, TCP, TLS}
 
   defstruct [:mod, :kind, :socket]
 
@@ -75,8 +75,8 @@ defmodule Tether.Transport do
   @type socket ::
           :gen_tcp.socket()
           | :ssl.sslsocket()
-          | Memory.socket()
-          | {Memory.listen(), pos_integer()}
+          | pid()
+          | {pid(), pos_integer()}
           | term()
 
   @typedoc "An open connection or listening socket, with the link that made it."
@@ -89,11 +89,11 @@ defmodule Tether.Transport do
   @type host :: String.t() | charlist() | :inet.ip_address()
 
   @typedoc "Where a listener is: a port, a socket file's path, or a `:memory` address."
-  @type where :: :inet.port_number() | String.t() | Memory.address()
+  @type where :: :inet.port_number() | String.t() | term()
 
   @typedoc """
   Why a socket operation failed: what `:gen_tcp`, `:ssl` or
-  `Tether.Transport.Memory` gave (`:ssl`'s own reasons are any term),
+  the `:memory` link gave (`:ssl`'s own reasons are any term),
   `:not_tls13`, or for a `:local` listener a tuple naming the path.
   """
   @type reason :: term()
@@ -234,10 +234,6 @@ defmodule Tether.Transport do
     mod = link!(kind)
     wrap(mod.connect(host, port, opts, timeout), mod, kind)
   end
-
-  @doc "The address for `host`: IPv4 if it has one, else IPv6."
-  @spec resolve(host()) :: {:ok, :inet.ip_address()} | {:error, :inet.posix()}
-  defdelegate resolve(host), to: Options
 
   @doc """
   Listen: for `:local` at `path:`, in a folder only this user can open
@@ -418,10 +414,4 @@ defmodule Tether.Transport do
 
     link.private!(where, opts, role)
   end
-
-  @doc false
-  # An option that must be given. Missing, it is named alone: Keyword.fetch!
-  # would print every option, the secret too.
-  @spec option!(keyword(), atom()) :: term()
-  defdelegate option!(opts, key), to: Options
 end

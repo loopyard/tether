@@ -15,7 +15,7 @@ defmodule Tether do
         @impl true
         def handle_call({:charge, card, cents}, peer)
             when is_binary(card) and byte_size(card) <= 19 and cents in 1..50_000,
-            do: Coffee.Cards.charge(card, cents, peer.id)
+            do: Coffee.GiftCards.charge(card, cents, peer)
       end
 
   Headquarters starts a listener under its supervisor.
@@ -43,7 +43,7 @@ defmodule Tether do
       {:ok, {:approved, balance}} = Tether.call(Coffee.HQ, {:charge, card, 450})
 
   Neither names a `transport:`, so the link is TLS 1.3, and the secret
-  proves each end to the other: no certificates to issue. This shop
+  proves each end holds it: no certificates to issue. This shop
   speaks version 1 and headquarters 1 and 2, so they speak 1, and
   headquarters' handler is told so (`peer.version`).
 
@@ -257,8 +257,10 @@ defmodule Tether do
   yet written. `{:error, {:remote, :busy}}` says the other side answered
   that it runs `max_calls:` already, and did not run this one.
 
-  A `timeout` that is not a non-negative integer or `:infinity` raises
-  `ArgumentError`, as it does for `cast/3` and `sync/2`.
+  The other side stops taking the call at `timeout`; the caller hears
+  back within a second after it. A `timeout` that is not a non-negative
+  integer or `:infinity` raises `ArgumentError`, as it does for `cast/3`
+  and `sync/2`.
   """
   @spec call(peer(), message(), timeout()) :: {:ok, message()} | {:error, reason()}
   def call(peer, message, timeout \\ 5_000) do
@@ -372,20 +374,18 @@ defmodule Tether do
   @doc """
   Cast `message` to every peer connected to `listener`. Returns
   `{:ok, count}` where `count` is the number of local peers that queued
-  the cast. A count of zero can also mean the message was invalid.
+  the cast. A message that is not plain data goes to none of them and
+  returns `{:error, {:invalid, reason}}`, as `cast/3` does.
   Up to 64 peers queue the cast concurrently. Two broadcasts from one
   process reach each peer in the order they were made. A listener that
   is down or stopping returns `{:error, :disconnected}`.
   """
-  @spec broadcast(listener(), message()) :: {:ok, non_neg_integer()} | {:error, :disconnected}
+  @spec broadcast(listener(), message()) ::
+          {:ok, non_neg_integer()} | {:error, :disconnected | {:invalid, term()}}
   def broadcast(listener, message) do
     with :ok <- Listener.running(listener) do
-      # Checked and encoded once, here, for every peer. What is not plain
-      # data goes to none.
-      case Codec.say(message) do
-        {:ok, bytes} -> {:ok, cast_all(listener, bytes)}
-        {:error, _} -> {:ok, 0}
-      end
+      # Checked and encoded once, here, for every peer.
+      with {:ok, bytes} <- said(message), do: {:ok, cast_all(listener, bytes)}
     end
   end
 

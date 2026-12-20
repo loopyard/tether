@@ -257,8 +257,8 @@ defmodule Tether.VersionsTest do
       assert {_s, {:ready, 2}} =
                Wire.handshake(port, protocol: name, versions: Enum.to_list(1..32))
 
-      # The revision before this one is told so, whatever else it said.
-      assert {_s, {:refused, :handshake}} =
+      # The revision before this one, an integer where the list is, is no hello.
+      assert {_s, {:refused, :not_a_hello}} =
                Wire.handshake(port, first: {:hello, 4, name, <<0::128>>, nonce})
     end
 
@@ -280,10 +280,6 @@ defmodule Tether.VersionsTest do
                  [protocol: Coffee.Protocol, versions: [3, 1, 2]] ++ base,
                  :client
                )
-
-      assert_raise ArgumentError, ~r/it is protocol: now/, fn ->
-        Tether.Options.validate!([contract: Coffee.Protocol] ++ base, :client)
-      end
     end
   end
 

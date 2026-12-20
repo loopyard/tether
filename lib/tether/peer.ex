@@ -218,14 +218,7 @@ defmodule Tether.Peer do
     # process that proves with them, and what it gives is checked. A
     # listener's peer shows the certificate its `identity:` gives now,
     # so one renewed since the listener started is shown.
-    opts =
-      if Options.deferred?(options) do
-        resolved = Options.resolve(options, [:secret, :identity])
-        Options.check_resolved!(resolved)
-        resolved
-      else
-        options
-      end
+    opts = Options.resolved!(options)
 
     role = opts.role
 
@@ -477,8 +470,6 @@ defmodule Tether.Peer do
   defp effect(:dial, state), do: connect(state)
   defp effect({:handshake, t}, state), do: handshake_server(state, t)
 
-  # The link is this peer's: told the handshake is over, and asked for
-  # its first frame.
   # The link is this peer's: told the handshake is over (from now on it
   # may carry bytes as they come, and the frames are found here), and
   # asked for what comes first.

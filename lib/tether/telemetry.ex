@@ -49,8 +49,10 @@ defmodule Tether.Telemetry do
       sent on it and not acknowledged. Measurements: `%{count: n}`.
       Metadata: `:name`, `:role`, `:id`.
     * `[:tether, :refused]`: something the other side sent was refused.
-      Measurements: `%{count: 1}`. Metadata: `:name`, `:role`, `:what`
-      (`:hello`, `:call`, `:cast` or `:reply`), `:reason`: `:not_plain`
+      Measurements: `%{count: 1}`. Metadata: `:name`, `:role`, `:id`, `:version`,
+      `:what` (`:hello`, `:call`, `:cast` or `:reply`), `:reason`: for a
+      hello, why the handshake refused it; `:said_again` for a call's
+      number repeated; `:not_plain`
       for a message that is not plain data, `:undecodable` for one whose
       bytes this side can't decode (an atom its code has never loaded,
       most often: the other side's code is newer), `:not_understood` for

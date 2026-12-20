@@ -105,6 +105,15 @@ defmodule Tether.Transport.Options do
   end
 
   @doc """
+  A secret, or a list of them with no gap in it: a nil there would be no
+  secret at all for whoever it fell to. The connection checks their
+  length too.
+  """
+  @spec secret?(term()) :: boolean()
+  def secret?([_ | _] = secrets), do: Enum.all?(secrets, &is_binary/1)
+  def secret?(secret), do: is_binary(secret)
+
+  @doc """
   An option that must be given. Missing, it is named alone:
   `Keyword.fetch!/2` would print every option, the secret too.
   """

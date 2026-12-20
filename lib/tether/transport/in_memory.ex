@@ -1,7 +1,9 @@
 defmodule Tether.Transport.InMemory do
   @moduledoc """
-  `transport: :memory`: `Tether.Transport.Memory` as a link, for two
-  peers in one BEAM, found by `address:`.
+  `transport: :memory`: a socket made of processes, for two peers in one
+  BEAM, found by `address:`. It is for tests, and for two parts of one
+  application that talk as two peers. Every layer above the socket (the
+  handshake, the codec, the handler) runs as it would over a network.
 
   Nothing keeps it private but the BEAM both sides share: either can
   reach around the connection if it wants (`:sys`, a named process).
@@ -18,11 +20,11 @@ defmodule Tether.Transport.InMemory do
   alias Tether.Transport.{Memory, Options}
 
   @typedoc "A listener, with the frame cap of the ends it accepts, or one end."
-  @type socket :: {Memory.listen(), pos_integer()} | Memory.socket()
+  @type socket :: {pid(), pos_integer()} | pid()
 
   @impl true
   @spec connect(term(), term(), keyword(), timeout()) ::
-          {:ok, Memory.socket()} | {:error, Transport.reason()}
+          {:ok, pid()} | {:error, Transport.reason()}
   def connect(_host, _port, opts, timeout) do
     Memory.connect(
       Options.option!(opts, :address),
@@ -34,23 +36,23 @@ defmodule Tether.Transport.InMemory do
 
   @impl true
   @spec listen(term(), keyword()) ::
-          {:ok, {Memory.listen(), pos_integer()}} | {:error, Transport.reason()}
+          {:ok, {pid(), pos_integer()}} | {:error, Transport.reason()}
   def listen(_port, opts) do
     with {:ok, listen} <- Memory.listen(Options.option!(opts, :address), opts),
          do: {:ok, {listen, Options.max_frame(opts)}}
   end
 
   @impl true
-  @spec accept({Memory.listen(), pos_integer()}, timeout()) ::
-          {:ok, Memory.socket()} | {:error, Transport.reason()}
+  @spec accept({pid(), pos_integer()}, timeout()) ::
+          {:ok, pid()} | {:error, Transport.reason()}
   def accept({listen, size}, timeout), do: Memory.accept(listen, size, timeout)
 
   @impl true
-  @spec send(Memory.socket(), iodata()) :: :ok | {:error, Transport.reason()}
+  @spec send(pid(), iodata()) :: :ok | {:error, Transport.reason()}
   defdelegate send(socket, data), to: Memory
 
   @impl true
-  @spec recv(Memory.socket(), timeout()) :: {:ok, binary()} | {:error, Transport.reason()}
+  @spec recv(pid(), timeout()) :: {:ok, binary()} | {:error, Transport.reason()}
   defdelegate recv(socket, timeout), to: Memory
 
   @impl true
@@ -59,24 +61,24 @@ defmodule Tether.Transport.InMemory do
   def close(socket), do: Memory.close(socket)
 
   @impl true
-  @spec next(Memory.socket()) :: :ok | {:error, Transport.reason()}
+  @spec next(pid()) :: :ok | {:error, Transport.reason()}
   def next(socket), do: Memory.setopts(socket, active: :once)
 
   @impl true
-  @spec give(Memory.socket(), pid()) :: :ok | {:error, Transport.reason()}
+  @spec give(pid(), pid()) :: :ok | {:error, Transport.reason()}
   def give(socket, pid), do: Memory.controlling_process(socket, pid)
 
   @impl true
-  @spec cap(Memory.socket(), pos_integer()) :: :ok | {:error, Transport.reason()}
+  @spec cap(pid(), pos_integer()) :: :ok | {:error, Transport.reason()}
   def cap(socket, size), do: Memory.setopts(socket, packet_size: size)
 
   @impl true
-  @spec port({Memory.listen(), pos_integer()}) ::
-          {:ok, Memory.address()} | {:error, Transport.reason()}
+  @spec port({pid(), pos_integer()}) ::
+          {:ok, term()} | {:error, Transport.reason()}
   def port({listen, _size}), do: Memory.address(listen)
 
   @impl true
-  @spec classify(Memory.socket(), term()) ::
+  @spec classify(pid(), term()) ::
           {:data, binary()} | :closed | {:error, Transport.reason()} | :other
   def classify(socket, {:tether_memory, socket, data}), do: {:data, data}
   def classify(socket, {:tether_memory_closed, socket}), do: :closed

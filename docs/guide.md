@@ -101,10 +101,8 @@ two agreed on (`peer.version`).
  end}
 ```
 
-`secret:` is given as `{module, function, arguments}`, as `:ssl` takes a
-password: the supervisor's child spec holds that, and the listener calls it
-when it starts. Given as the secret itself, it would sit in the child spec,
-where `:sys.get_status/1` and a supervisor's report can print it.
+`secret:` is given as `{module, function, arguments}` so the secret never
+sits in the child spec, where a supervisor's report can print it.
 
 `ip:` binds to one address; on Fly, `fly-local-6pn` is the private network
 only. That network encrypts between machines already, and Tether encrypts
@@ -206,7 +204,10 @@ test "a revoke closes the server at once" do
      host: "127.0.0.1", port: Tether.address(listener), secret: secret,
      hello: %{node: "test", region: "sjc"}}
   )
-  # ...
+  # A peer is listed a moment after its client is up: wait for both.
+  ref = Tether.watch(Relay.Mothership)
+  assert_receive {:tether, ^ref, :up}
+  # ... a first call, which is handled only once the listener lists the relay
   {:ok, 1} = Tether.broadcast(listener, {:revoke, key})
 end
 ```

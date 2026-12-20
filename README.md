@@ -28,11 +28,11 @@ Each side supervises its end of the connection. The two applications can run in 
 
 ## Install
 
-Tether requires Elixir 1.17+ and OTP 27+. CI checks the package on Elixir 1.17 with OTP 27 and Elixir 1.20 with OTP 29. Until the first Hex release, add the Git dependency to both applications and commit the same revision in both lockfiles.
+Tether requires Elixir 1.17+ and OTP 27+. CI checks the package on Elixir 1.17 with OTP 27 and Elixir 1.20 with OTP 29. Add it to both applications.
 
 ```elixir
 defp deps do
-  [{:tether, github: "loopyard/tether", branch: "main"}]
+  [{:tether, github: "loopyard/tether"}]
 end
 ```
 
@@ -118,8 +118,11 @@ case Tether.call(Coffee.HQ, {:charge, card, 450}) do
   {:error, reason} -> check_charge(card, reason)
 end
 
-# At headquarters, count how many local writers accepted the update.
+# At headquarters, tell every shop. `queued` is how many it was queued for.
 {:ok, queued} = Tether.broadcast(Coffee.Shops, {:price, "latte", 525})
+
+# Or tell one shop, by the id `authenticate:` gave it.
+Tether.cast({:via, Tether.Listener, {Coffee.Shops, "Main Street"}}, {:price, "latte", 525})
 ```
 
 ### The Wi-Fi drops
@@ -133,6 +136,7 @@ receive do
   {:tether, ^ref, :up} -> IO.puts("headquarters is online")
   {:tether, ^ref, :down} -> IO.puts("headquarters is offline")
   {:tether, ^ref, :replaced} -> IO.puts("another client claimed this shop ID")
+  {:tether, ^ref, {:unacknowledged, casts}} -> IO.puts("#{length(casts)} casts may not have arrived")
 end
 ```
 
@@ -140,7 +144,7 @@ If the client process crashes, the shop's supervisor restarts it like any other 
 
 ## When is it safe to retry a call?
 
-`Tether.call/3` waits five seconds by default and never retries. For a charge, the important distinction is whether the receiver could have changed the balance.
+Calls and casts are at-most-once. `Tether.call/3` waits five seconds by default, and nothing is retried or replayed: you are told what is uncertain. For a charge, the important distinction is whether the receiver could have changed the balance.
 
 | Result | What the shop knows |
 |---|---|
@@ -164,7 +168,7 @@ If the client process crashes, the shop's supervisor restarts it like any other 
    └─ handed back: [cast 3]
 ```
 
-`Tether.cast/3` returns `:ok` when the local writer accepts the message. If the window of outstanding casts is full, it returns `{:error, :busy}`.
+`Tether.cast/3` returns `:ok` once the message is queued to send. If too many earlier casts are still unacknowledged, it returns `{:error, :busy}`.
 
 `Tether.sync/2` waits for the receiver to acknowledge all earlier casts on the connection. **An acknowledgement tells you how far the receiver got.** It also acknowledges a cast it dropped because no clause matched or whose handler raised. Use a call when you need to know whether a price change succeeded.
 
@@ -179,7 +183,7 @@ handle_call({ping, N}, #{version := 1}) when is_integer(N) ->
     {pong, N}.
 ```
 
-The caller runs `tether:call(ping_client, {ping, 42}, 1000)` and receives `{ok, {pong, 42}}`. Both APIs share the same processes and options. Include Elixir and the `tether` application in your release.
+The caller runs `tether:call(ping_client, {ping, 42}, 1000)` and receives `{ok, {pong, 42}}`. Both APIs share the same processes and options. `tether` covers calls, casts, watches and child specs; for the rest, call `'Elixir.Tether':broadcast/2` and friends. Include Elixir and the `tether` application in your release.
 
 Try it in `iex -S mix` from this checkout. Both endpoints run in memory.
 
@@ -195,12 +199,12 @@ iex> :tether_ping.run()
 Use distributed Erlang inside a cluster you control. Connected nodes can run code on one another. A shop computer needs much less access. With Tether, headquarters decides which operations a shop can request. Only plain data crosses the connection. Pids, references, ports, functions and structs stay local.
 
 - **Ordering.** Casts run one at a time per connection. A call can overtake an earlier cast. Wait for `Tether.sync/2` first if the order matters. Tether never replays casts after a disconnect.
-- **Trust.** TLS 1.3 is the default. A shared secret proves membership in the group. Any shop with that secret can claim another shop's name. Use [individual certificates](docs/operations.md) when identity matters. Validate the hello, messages and replies.
-- **Size.** Each end holds a whole message in memory. The default frame limit is 1 MB. For files, send a URL or use a separate socket. See [limits and backpressure](docs/limits.md).
+- **Trust.** TLS 1.3 is the default. A shared secret proves membership in the group. Any shop with that secret can claim another shop's name. Use [individual certificates](docs/operations.md) when identity matters. Validate the hello (what a shop says about itself when it connects), messages and replies.
+- **Size.** Each end holds a whole message in memory. A message is 1 MB at most by default. For files, send a URL or use a separate socket. See [limits and backpressure](docs/limits.md).
 - **Upgrades.** Peers choose their highest common protocol version. Add a clause for a new message. [Add a version](docs/evolving.md) when an existing message changes meaning.
 
 ## In production
 
-[Loopyard](https://loopyard.ai) uses Tether's revision 5 protocol between its relays and loopyard.ai. The library is pre-release. `Tether.Authority` is experimental, and the security design has had no independent review.
+[Loopyard](https://loopyard.ai) runs Tether between its relays and loopyard.ai. This is 0.1.0, the first release. `Tether.Authority` is experimental, and nobody outside the project has reviewed the security design.
 
 [Build a protocol](docs/guide.md) · [Operate a listener](docs/operations.md) · [Security](docs/security.md) · [Delivery guarantees](docs/spec.md) · [Tests and proofs](docs/testing.md) · [Alternatives](docs/why.md) · [Changelog](CHANGELOG.md)

@@ -26,7 +26,7 @@ Two things to know first:
 
 ```text
 client                                              server
-  |  TLS 1.3 handshake (transport :ssl)               |
+  |  TLS 1.3 handshake (transport: :tls)              |
   |-- {:hello, revisions, protocol, versions, max_frame, nonce} ->|
   |                                                   |  read as bytes; picks a revision and a version
   |<- {:welcome, revision, revisions, version, versions, max_frame, hello, nonce, proof}
@@ -80,7 +80,7 @@ What else closes a connection: there is no goodbye frame. A peer just
 closes the socket. It does so on a frame it refuses (see "What a
 receiver refuses"), on nothing heard for `dead_after_ms`, on a write that
 can't finish in `send_timeout`, and when a cast handler runs past
-`cast_timeout`. Bytes of a frame still arriving count as heard, and a
+`cast_handler_timeout`. Bytes of a frame still arriving count as heard, and a
 frame is written 64 KB at a time with `send_timeout` for each, so a big
 frame on a slow link does neither. That is how each side reads and
 writes the frames; the bytes on the wire are the same.
@@ -244,10 +244,6 @@ unread. A revision 5 server takes this hello, from a client that speaks
 1111111111111111111111111111111111111111111111111111116d00000004
 6d6f7265
 ```
-
-A hello of revision 4 or before said one revision, as an integer where
-the list is now. A server answers it `{:refused, :handshake}`, bare,
-which is what those revisions know.
 
 ## A protocol is a name and the versions each side speaks
 
@@ -440,10 +436,8 @@ equal to the one it computes.
 The server:
 
 1. Reads the start of the hello as bytes. Compressed: `:compressed`.
-   A tuple of 2 to 8 elements starting `:hello` and then an integer,
-   whatever follows (revision 4 and before): `:handshake`. Anything
-   else that does not start `{:hello, revisions`, or revisions that are
-   not a list of revisions: `:not_a_hello`.
+   Anything that does not start `{:hello, revisions`, or revisions
+   that are not a list of revisions: `:not_a_hello`.
 2. Picks the highest revision in both lists. None:
    `{:refused, :handshake, revisions}`, with its own.
 3. Reads the rest of the hello as the revision picked lays it out. Any
@@ -611,7 +605,7 @@ has seen on this connection is answered `{:fail, ref, :refused}`.
 when the call is sent. Tether never sends a call with nothing left,
 nor one whose caller stopped waiting while it waited behind other
 frames to be written: such a call never left.
-The receiver stops the handler at `left` or at its own `call_timeout`
+The receiver stops the handler at `left` or at its own `call_handler_timeout`
 (60 s), whichever comes first. It tells the caller `{:fail, ref,
 :timeout}` only when its own limit came first; at `left`, the caller
 has stopped waiting, and nothing is sent. A call that arrives with `left`
@@ -632,7 +626,7 @@ ignored.
 | `max_calls` (100) handlers already running | `{:fail, ref, :busy}` |
 | No clause of its handler matches the message, it has no handler, or the message's bytes don't decode there (an atom it doesn't know) | `{:fail, ref, :not_understood}` |
 | The message is not plain data (a compressed term included), or its number was said before | `{:fail, ref, :refused}` |
-| Its own `call_timeout` passed before `left` | `{:fail, ref, :timeout}` |
+| Its own `call_handler_timeout` passed before `left` | `{:fail, ref, :timeout}` |
 
 `:not_understood` is how two sides at different versions of an
 application find out what the other lacks: the call was not run, the
@@ -753,7 +747,7 @@ Closing sends nothing.
 | Reason | Why |
 |---|---|
 | `:compressed` | the hello, or the proof's payload, was a compressed term |
-| `:handshake` | sent as `{:refused, :handshake, revisions}`: no revision is in both the client's list and the server's. Bare, to a hello of revision 4 or before |
+| `:handshake` | sent as `{:refused, :handshake, revisions}`: no revision is in both the client's list and the server's |
 | `:not_a_hello` | the first frame is not a hello of the layout above, or its revisions or versions are not a list of them, or its `max_frame` is 0 |
 | `:wrong_protocol` | the hello names another protocol |
 | `:no_common_version` | sent as `{:refused, :no_common_version, versions}`: no version is in both the client's list and the server's |
@@ -777,7 +771,7 @@ client takes any atom it doesn't know as a failed dial.
 | `:not_understood` | no clause of the receiver's handler matches the message, it has no handler, or the message's bytes don't decode there |
 | `:raised` | the handler raised or died |
 | `:bad_reply` | the handler's reply is not plain data, or its frame is more than the caller's `max_frame` |
-| `:timeout` | the receiver's `call_timeout` passed before the caller's deadline |
+| `:timeout` | the receiver's `call_handler_timeout` passed before the caller's deadline |
 
 ## Test vectors
 
@@ -942,19 +936,3 @@ bytes.
     then its parts, after any earlier message's; take everything else in
     order as it comes, and run or hand on the message once whole. Take
     whole messages of any size too.
-
-## Where it is in the code
-
-| Part | File |
-|---|---|
-| Framing and caps | `lib/tether/transport.ex`, `lib/tether/transport/options.ex` |
-| TLS and the exporter | `lib/tether/transport/tls.ex` |
-| Canonical encoding | `lib/tether/canonical.ex` |
-| Decoding, and what is plain data | `lib/tether/codec.ex` |
-| What a side does with a message | `lib/tether/handler.ex` |
-| Handshake frames read as bytes | `lib/tether/frame.ex` |
-| Handshake and proofs | `lib/tether/handshake.ex` |
-| Frames after the handshake | `lib/tether/peer/core.ex` |
-| Writing them, a message in parts a part at a time | `lib/tether/peer/writer.ex` |
-| Cast numbering, window, acknowledgements | `lib/tether/casts.ex` |
-| The handshake's model and vectors | `formal/handshake/` |

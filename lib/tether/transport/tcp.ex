@@ -123,7 +123,7 @@ defmodule Tether.Transport.TCP do
       true -> raise ArgumentError, unencrypted(role, where)
     end
 
-    unless secret?(Keyword.get(opts, :secret)) or Keyword.get(opts, :anyone) == true,
+    unless Options.secret?(Keyword.get(opts, :secret)) or Keyword.get(opts, :anyone) == true,
       do:
         raise(
           ArgumentError,
@@ -137,10 +137,6 @@ defmodule Tether.Transport.TCP do
 
     :ok
   end
-
-  # Checked in full by the connection (Tether.Handshake.secrets?/1).
-  defp secret?([_ | _] = secrets), do: Enum.all?(secrets, &is_binary/1)
-  defp secret?(secret), do: is_binary(secret)
 
   defp unencrypted(role, where) do
     verb = if role == :server, do: "listen on", else: "dial"
