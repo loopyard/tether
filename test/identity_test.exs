@@ -357,18 +357,15 @@ defmodule Tether.IdentityTest do
           end
         )
 
-      log =
-        capture_log(fn ->
-          assert {s, {:refused, :not_allowed}} =
-                   Wire.handshake(Tether.address(listener), protocol: "demo")
+      capture_log(fn ->
+        assert {s, {:refused, :not_allowed}} =
+                 Wire.handshake(Tether.address(listener), protocol: "demo")
 
-          :gen_tcp.close(s)
-        end)
+        :gen_tcp.close(s)
+      end)
 
       assert_received {:authenticating, pid}
       gone(pid, 3_000)
-      # Said sparingly across the node (logging_test), so maybe not here.
-      refute log =~ "terminating"
       assert eventually(fn -> Tether.peers(listener) == [] end, 3_000)
       GenServer.stop(listener)
     end

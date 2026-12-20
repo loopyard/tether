@@ -253,7 +253,7 @@ defmodule Tether.WireDocTest do
   defp mac(secret, label, t, bytes),
     do:
       :crypto.mac(:hmac, :sha256, secret, [
-        "hermetic ",
+        "tether ",
         label,
         0,
         <<byte_size(t)::32>>,

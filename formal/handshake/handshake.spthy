@@ -20,7 +20,7 @@ begin
   client a list of two secrets (secret: [a, b]).
 
   Abstractions:
-  - HMAC-SHA256(secret, "hermetic " || label || 0 || len(T) || T || bytes)
+  - HMAC-SHA256(secret, "tether " || label || 0 || len(T) || T || bytes)
     is a free binary function hmac(k, <label, T, bytes>). The real input
     is unambiguous (labels hold no 0 byte, T is length-prefixed), so
     tupling is faithful.
@@ -120,7 +120,7 @@ macros: r6(x) = x
 macros: r6(x) = 'n'
 #endif
 
-// The label in each MAC: "hermetic " <> side <> 0 (mac/4), with
+// The label in each MAC: "tether " <> side <> 0 (mac/4), with
 // side one of server, client, ready, refused, replaced. -D=CONFLATE is a
 // control only: one label for all five, to show the labels are what keep
 // the proofs apart.

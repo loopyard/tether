@@ -11,6 +11,4 @@ The first release.
 - **An Erlang API.** `tether:call/3`, `tether:cast/3`, `tether:sync/2`, `tether:watch/1` and `-behaviour(tether).`
 - **Wire revision 5.** Peers pick the highest revision and protocol version both list, so either end can be deployed first. [The wire](https://github.com/loopyard/tether/blob/main/docs/wire.md) says every byte.
 
-The library was called Hermetic before this release, and three constants on the wire still say so: the prefix `"hermetic "` of each proof's label, the TLS exporter label `EXPERIMENTAL-hermetic`, and the name `hermetic` in the certificate a listener with no identity makes for itself. Changing one is a wire change.
-
 Nobody who reviews protocols for a living has read the handshake or `Tether.Authority`. [Security](https://github.com/loopyard/tether/blob/main/docs/security.md) says what the tests and models establish.
