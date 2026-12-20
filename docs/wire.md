@@ -212,6 +212,13 @@ that says anything else (`:wrong_revision`). Both lists and the pick are
 in the transcript T, so under a secret no one between the two can take
 the newest revision out of a list to make them speak an older one.
 
+A revision never changes once it has shipped. Any change to the bytes
+on the wire, however small, is the next revision, and a build keeps
+speaking the one before it for at least one release, so a peer that has
+not been upgraded yet still connects. Each revision's frames, as the
+code makes them, are written down in `test/revisions/` and checked by
+`test/revisions_test.exs`.
+
 Two things hold in every revision, so that two builds with no revision
 in common can still tell each other so:
 
