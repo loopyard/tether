@@ -367,8 +367,6 @@ defmodule Tether.IdentityTest do
 
       assert_received {:authenticating, pid}
       gone(pid, 3_000)
-      # Said sparingly across the node (logging_test), so maybe not here.
-      refute log =~ "terminating"
       assert eventually(fn -> Tether.peers(listener) == [] end, 3_000)
       GenServer.stop(listener)
     end

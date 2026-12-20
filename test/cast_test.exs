@@ -722,7 +722,7 @@ defmodule Tether.CastTest do
         )
 
       framed = [<<byte_size(transcript)::32>>, transcript]
-      assert mac == :crypto.mac(:hmac, :sha256, secret, ["hermetic server", 0, framed, theirs])
+      assert mac == :crypto.mac(:hmac, :sha256, secret, ["tether server", 0, framed, theirs])
 
       # Without the revision, the proof is not over the same T.
       old =
@@ -731,15 +731,15 @@ defmodule Tether.CastTest do
         )
 
       old = [<<byte_size(old)::32>>, old]
-      refute mac == :crypto.mac(:hmac, :sha256, secret, ["hermetic server", 0, old, theirs])
+      refute mac == :crypto.mac(:hmac, :sha256, secret, ["tether server", 0, old, theirs])
 
       said = :erlang.term_to_binary(Wire.said(%{id: "w"}, "run", {3, 4_096}))
-      proof = :crypto.mac(:hmac, :sha256, secret, ["hermetic client", 0, framed, said])
+      proof = :crypto.mac(:hmac, :sha256, secret, ["tether client", 0, framed, said])
       :ok = Wire.send_term(s, {:proof, proof, said})
       {:ok, {:ready, bytes, ready_mac}} = Wire.recv_term(s)
 
       assert ready_mac ==
-               :crypto.mac(:hmac, :sha256, secret, ["hermetic ready", 0, framed, bytes])
+               :crypto.mac(:hmac, :sha256, secret, ["tether ready", 0, framed, bytes])
 
       assert {7, 12_345} = :erlang.binary_to_term(bytes)
       :gen_tcp.close(s)

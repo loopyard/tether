@@ -37,10 +37,10 @@ Three rules for the handshake itself:
   tuple shape accepted "for now" is only a second path to get wrong.
 - **A check on a list checks every element.** `nil` inside a list of
   secrets once counted as "no secret" and switched authentication off.
-- **The wire keeps the old name.** The library was called Hermetic, and
-  the proofs' label prefix `"hermetic "`, the TLS exporter label
-  `EXPERIMENTAL-hermetic` and the generated certificate's name `hermetic`
-  still say so (`test/wire_name_test.exs`). Renaming one is a wire change.
+- **The wire's own names are pinned.** The proofs' label prefix
+  `"tether "`, the TLS exporter label `EXPERIMENTAL-tether` and the
+  generated certificate's name `tether` (`test/wire_name_test.exs`).
+  Changing one is a wire change.
 
 ## A limit agreed between two sides
 

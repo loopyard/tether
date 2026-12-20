@@ -106,7 +106,7 @@ section 7.5). Both ends compute it once the TLS handshake is done, and
 it is the last element of the transcript T:
 
 ```vector tls.exporter.label
-EXPERIMENTAL-hermetic
+EXPERIMENTAL-tether
 ```
 
 ```vector tls.exporter.length
@@ -405,12 +405,11 @@ as they were sent.
 ### Each proof is an HMAC with a label
 
 ```text
-proof = HMAC-SHA256(secret, "hermetic " || label || 0x00 || u32_be(len(T)) || T || bytes)
+proof = HMAC-SHA256(secret, "tether " || label || 0x00 || u32_be(len(T)) || T || bytes)
 ```
 
-The prefix `"hermetic "`, like the exporter label `EXPERIMENTAL-hermetic`,
-is the name the library had before it was Tether. It stays: changing it
-would be a wire change.
+The prefix `"tether "`, like the exporter label `EXPERIMENTAL-tether`,
+is part of the wire: changing it would be a wire change.
 
 <!-- macs -->
 | Frame | Label | `bytes` | Key |
@@ -872,23 +871,23 @@ transcript:
 ```
 
 ```vector hs.mac.welcome
-64cfc898d888adc0543a1f3a40225e9a16b14cfedd73baa6145afed77d52ceb7
+95f9468d448021b1522a83bbfaa18ba4e73b36ffefe1e7b4a70a83ae76122b52
 ```
 
 ```vector hs.mac.proof
-a79ea6f724a5afe912c7c70c2d057c1015c82c24a2c9b02b62ac4a9f4107d776
+27077af37153354bdbee2e4f31c021ace0195774dfc03fc5b1860fc1264bed57
 ```
 
 ```vector hs.mac.ready
-db37a04f13c330c4402573c733db875dec4466ed959c3dc58f6061a65800a17a
+68c8da904aa46221c14f5321f42bb428a879846a7b01d6dd81afe0ee1e9ac94e
 ```
 
 ```vector hs.mac.refused
-7c2616b75343cbe3f1e7f65b51b16af2d58f4e62bca08d7db548e8579f99a407
+99d40d4ce981b6666de30478550052ab939c3b129e7a5ccb28558945cdffc3ac
 ```
 
 ```vector hs.mac.replaced
-324f4930ef65240dcb10668e2bb6c5812589b62500aa7fec621d4f24fe03f44b
+c47ae98caae576265fbaf0f5f58dff5ec79ccb53c2857f82b29a1b66d07a0b1f
 ```
 
 The file's second case is the same over TLS, with a binding, a client
@@ -907,7 +906,7 @@ bytes.
    picked, client revisions, server revisions, name, client versions,
    server versions, the version picked, client `max_frame`, server
    `max_frame`, client nonce, server nonce, binding last, on both sides.
-   Then `"hermetic "`, the label, one zero byte, T's length as 4 bytes,
+   Then `"tether "`, the label, one zero byte, T's length as 4 bytes,
    T, and the bytes exactly as they were sent.
 3. **The first three frames as exact bytes.** Binaries as `6d`, tuples
    as `68`, integers as `61` or `62`, nothing trailing, a 32-byte nonce,

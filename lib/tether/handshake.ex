@@ -55,7 +55,7 @@ defmodule Tether.Handshake do
   #
   # Every proof is an HMAC-SHA256 with the shared `secret:` over a label,
   # the transcript T, and the bytes the frame carries:
-  # `hmac(secret, "hermetic " <> label <> <<0>> <> <<byte_size(T)::32>> <> T <> bytes)`.
+  # `hmac(secret, "tether " <> label <> <<0>> <> <<byte_size(T)::32>> <> T <> bytes)`.
   # T is the canonical bytes (`Tether.Canonical`) of the revision
   # picked, the revisions the client said, the revisions the server said,
   # the protocol's name, the versions the client said, the versions the
@@ -150,8 +150,8 @@ defmodule Tether.Handshake do
 
   @hello_ms 5_000
 
-  # The wire's name, from when the library was called Hermetic; changing it is a wire change.
-  @mac_prefix "hermetic "
+  # On the wire: changing it is a wire change.
+  @mac_prefix "tether "
 
   # The handshake's own revision. A change to the handshake, or to what
   # either side says once it is up, gets a new number. Each side says the

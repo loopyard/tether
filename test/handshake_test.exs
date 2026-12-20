@@ -809,7 +809,7 @@ defmodule Tether.HandshakeTest do
         framed = [<<byte_size(transcript)::32>>, transcript]
 
         assert server_mac ==
-                 :crypto.mac(:hmac, :sha256, @secret, ["hermetic server", 0, framed, theirs])
+                 :crypto.mac(:hmac, :sha256, @secret, ["tether server", 0, framed, theirs])
 
         proof = proof_for.([framed, hello])
         :ok = Wire.send_term(s, {:proof, proof, hello})
@@ -817,7 +817,7 @@ defmodule Tether.HandshakeTest do
         {:erlang.binary_to_term(frame), proof}
       end
 
-      honest = &:crypto.mac(:hmac, :sha256, @secret, ["hermetic client", 0, &1])
+      honest = &:crypto.mac(:hmac, :sha256, @secret, ["tether client", 0, &1])
       assert {{:ready, _window, _proof}, recorded} = handshake.(honest)
       assert {{:refused, :not_allowed}, _} = handshake.(fn _ -> recorded end)
     end
@@ -913,7 +913,7 @@ defmodule Tether.HandshakeTest do
 
   describe "what a stranger can learn, and cannot replay" do
     test "reflection: the server's own proof, sent back as the client's, is refused" do
-      # The labels ("hermetic server\\0", "hermetic client\\0", "hermetic
+      # The labels ("tether server\\0", "tether client\\0", "tether
       # ready\\0", then a 32-bit length of the transcript) keep the three
       # proofs apart, though all three cover the same transcript.
       {_listener, port} =

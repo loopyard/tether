@@ -68,12 +68,11 @@ defmodule Tether.Transport.TLS do
 
   @tls13 [versions: [:"tlsv1.3"]]
 
-  # The wire's name, from when the library was called Hermetic; changing it is a wire change.
-  @exporter_label "EXPERIMENTAL-hermetic"
+  # On the wire: changing it is a wire change.
+  @exporter_label "EXPERIMENTAL-tether"
 
-  # The wire's name, from when the library was called Hermetic; changing it is a wire change.
-  # (The name in the certificate a listener with no identity makes for itself.)
-  @generated_name "hermetic"
+  # The name in the certificate a listener with no identity makes for itself.
+  @generated_name "tether"
 
   # Options that give a client something to check a certificate against
   # (or say not to), and ones that give a listener a certificate to show.

@@ -5,7 +5,7 @@ defmodule Tether.HandshakeModelTest.Spec do
   #
   #   T     = canonical({revision, crevisions, srevisions, name, cversions, sversions, version,
   #                      cframe, sframe, cnonce, snonce, binding})
-  #   proof = hmac_sha256(secret, "hermetic " <> label <> <<0>> <> <<byte_size(T)::32>> <> T <> bytes)
+  #   proof = hmac_sha256(secret, "tether " <> label <> <<0>> <> <<byte_size(T)::32>> <> T <> bytes)
   #
   # The canonical encoding is written out again too (a tag, a 32-bit
   # size, the contents), for the four kinds T holds.
@@ -65,8 +65,7 @@ defmodule Tether.HandshakeModelTest.Spec do
   def mac(nil, _label, _t, _bytes), do: nil
 
   def mac(secret, label, t, bytes) when is_binary(label),
-    do:
-      :crypto.mac(:hmac, :sha256, secret, ["hermetic ", label, 0, <<byte_size(t)::32>>, t, bytes])
+    do: :crypto.mac(:hmac, :sha256, secret, ["tether ", label, 0, <<byte_size(t)::32>>, t, bytes])
 
   # What canonical bytes of a tuple say about it: its arity, and its
   # first element when that is an integer.
@@ -282,9 +281,9 @@ defmodule Tether.HandshakeModelTest do
     # byte for byte as it is (test/wire_name_test.exs pins it).
     %{
       "about" =>
-        "Hermetic handshake golden vectors. T = canonical({revision, crevisions, srevisions, " <>
+        "Tether handshake golden vectors. T = canonical({revision, crevisions, srevisions, " <>
           "name, cversions, sversions, version, cframe, sframe, cnonce, snonce, binding}); " <>
-          "mac = hmac_sha256(secret, \"hermetic \" <> label <> <<0>> <> " <>
+          "mac = hmac_sha256(secret, \"tether \" <> label <> <<0>> <> " <>
           "<<byte_size(T)::32>> <> T <> bytes). Checked by test/handshake_model_test.exs; " <>
           "all byte strings in hex.",
       "revision" => 5,
