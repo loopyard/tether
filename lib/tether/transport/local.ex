@@ -40,22 +40,29 @@ defmodule Tether.Transport.Local do
   # leaves one case: root can open another user's private folder.)
   defp mine(dir) do
     case {File.stat(dir), me()} do
-      {{:ok, %{uid: uid}}, uid} -> :ok
-      {{:ok, _}, nil} -> :ok
-      {{:ok, _}, _me} -> {:error, {:not_private, dir, "it belongs to another user"}}
-      {{:error, reason}, _} -> {:error, {reason, dir}}
+      {{:ok, %{uid: uid}}, uid} ->
+        :ok
+
+      {{:ok, _}, nil} ->
+        {:error, {:not_private, dir, "this BEAM could not tell which user it runs as"}}
+
+      {{:ok, _}, _me} ->
+        {:error, {:not_private, dir, "it belongs to another user"}}
+
+      {{:error, reason}, _} ->
+        {:error, {reason, dir}}
     end
   end
 
   # Which user this BEAM runs as. Erlang has no getuid, so: the owner of
-  # a file it makes, found once. nil if it can't make one, and then only
-  # the folder's mode is checked.
+  # a file it makes, found once, under a name no one else can guess and
+  # make first. nil if it can't make one, and then nothing is dialed.
   defp me do
     with nil <- :persistent_term.get({__MODULE__, :uid}, nil) do
       file =
         Path.join(
           System.tmp_dir() || ".",
-          ".tether-#{System.pid()}-#{System.unique_integer([:positive])}"
+          ".tether-" <> Base.url_encode64(:crypto.strong_rand_bytes(16), padding: false)
         )
 
       uid =

@@ -524,10 +524,10 @@ defmodule Tether.WireDocTest do
                "{:refused, :handshake, revisions}"
              ]
 
-    # Revision 4's own hello, of another form, is told :handshake bare;
-    # and what the page says is no list of revisions or of versions, or
-    # no frame size, is no hello.
-    assert {:refuse, {:refused, :handshake}, :handshake} ==
+    # Revision 4's own hello, of another form, is no hello; nor is what
+    # the page says is no list of revisions or of versions, or no frame
+    # size.
+    assert {:refuse, {:refused, :not_a_hello}, :not_a_hello} ==
              serve([], callbacks(), [
                Codec.encode({:hello, 4, "tiny", "C7o9-pyOVlT4w05K", nonce(0x11)})
              ])

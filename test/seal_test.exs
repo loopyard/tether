@@ -357,9 +357,9 @@ defmodule Tether.SealTest do
                     nonce}
                )
 
-      assert {_, {:refused, :handshake}} = raw(listener, first: {:hello, 1, "demo", [], nonce})
+      assert {_, {:refused, :not_a_hello}} = raw(listener, first: {:hello, 1, "demo", [], nonce})
       # Revision 4's hello: a name, a fingerprint and a nonce.
-      assert {_, {:refused, :handshake}} =
+      assert {_, {:refused, :not_a_hello}} =
                raw(listener, first: {:hello, 4, "demo", <<1::128>>, nonce})
     end
   end

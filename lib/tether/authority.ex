@@ -3,7 +3,7 @@ defmodule Tether.Authority do
   A certificate for each machine, signed by one root you make.
 
   **Experimental.** This is a small certificate authority of Tether's
-  own, and no cryptographer outside the project has reviewed it. It
+  own, and nobody who reviews certificate code for a living has read it. It
   issues from one root only: no intermediates, no revocation lists, no
   OCSP, and none are planned. Where you already run a PKI, give the TLS
   link its certificates (`transport: :tls`) instead.

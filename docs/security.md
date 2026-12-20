@@ -2,6 +2,8 @@
 
 What Tether protects against, what it doesn't, and why.
 
+Nobody who reviews protocols for a living has read the handshake or `Tether.Authority`. What follows is what the code, its tests and its models establish.
+
 ## Who we assume is out there
 
 **Someone on the same network who doesn't hold the secret.** They can open connections, send any bytes, and pretend to be a server a client might dial. Tether is built to make them useless, with one exception over plain TCP: see "What it doesn't do".
@@ -60,4 +62,4 @@ What Tether protects against, what it doesn't, and why.
 
 ## Where it runs for us
 
-Between Loopyard's relays and its main application, inside Fly.io's private network, which WireGuard encrypts between machines. Plain TCP, a shared secret both sides prove, and a listener bound to the private address only.
+Between Loopyard's relays and its main application, inside Fly.io's private network, which WireGuard encrypts between machines. TLS 1.3 all the same, a shared secret both sides prove, and a listener bound to the private address only.

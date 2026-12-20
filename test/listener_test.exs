@@ -338,7 +338,7 @@ defmodule Tether.ListenerTest do
 
       peer = wait_up(dial(port, "v6", protocol: "demo", host: "::1"))
       assert {:ok, {:granted, 1}} = Tether.call(peer, {:grant, "a"})
-      assert {:ok, {0, 0, 0, 0, 0, 0, 0, 1}} = Tether.Transport.resolve("::1")
+      assert {:ok, {0, 0, 0, 0, 0, 0, 0, 1}} = Tether.Transport.Options.resolve("::1")
     end
   end
 

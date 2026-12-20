@@ -104,4 +104,37 @@ defmodule Tether.LoggingTest do
 
     assert length(String.split(log, "refused a")) == 2, log
   end
+
+  # Whoever connects decides how often authenticate: fails and what it
+  # is given: the log gets a line now and then, and never the hello.
+  describe "an authenticate that keeps failing" do
+    test "is logged once with a count to follow, and never with the hello" do
+      listener =
+        listen(
+          protocol: "demo",
+          anyone: true,
+          authenticate: fn %{id: id} -> {:ok, id} end
+        )
+
+      # The last line said, by any test before this one, is forgotten.
+      :atomics.put(:persistent_term.get(Tether.Callback), 1, 0)
+
+      log =
+        capture_log(fn ->
+          for _ <- 1..5 do
+            assert {s, {:refused, :not_allowed}} =
+                     Wire.handshake(Tether.address(listener),
+                       protocol: "demo",
+                       hello: %{password: "hunter2-from-peer"}
+                     )
+
+            :gen_tcp.close(s)
+          end
+        end)
+
+      assert [_, said] = String.split(log, "authenticate raised FunctionClauseError")
+      refute said =~ "authenticate raised"
+      refute log =~ "hunter2"
+    end
+  end
 end

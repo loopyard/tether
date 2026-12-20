@@ -82,7 +82,7 @@ In occam, every channel declared a protocol: the exact structure of every messag
 
 ### MIT, 1984 and 1988
 
-Saltzer, Reed and Clark's "End-to-End Arguments in System Design" showed that only the two ends can know a thing was done: no acknowledgement lower down can say so. Liskov and Shrira's "Promises" then gave Argus call-streams: calls and one-way sends over a stream, delivered in order exactly once, or the stream *breaks* and every call without a reply is told. That is Tether's link, nearly word for word, and where its acknowledged casts come from.
+Saltzer, Reed and Clark's "End-to-End Arguments in System Design" showed that only the two ends can know a thing was done: no acknowledgement lower down can say so. Liskov and Shrira's "Promises" then gave Argus call-streams: calls and one-way sends over a stream, delivered in order exactly once, or the stream *breaks* and every call without a reply is told. Tether's link is that stream without the exactly-once: it breaks, tells every call without a reply, and hands back the casts not acknowledged.
 
 ### Sun, 1994
 

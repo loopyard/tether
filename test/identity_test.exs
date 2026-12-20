@@ -107,7 +107,7 @@ defmodule Tether.IdentityTest do
 
       assert {:not_up, _} = connect(listener, identity: stranger)
       assert {:not_up, _} = connect(listener, secret: String.duplicate("s", 32))
-      assert Tether.Listener.peers(listener) == []
+      assert Tether.peers(listener) == []
     end
 
     test "a client names the server it means; another server of the same root is refused",
@@ -367,7 +367,8 @@ defmodule Tether.IdentityTest do
 
       assert_received {:authenticating, pid}
       gone(pid, 3_000)
-      assert log =~ "authenticate"
+      # Said sparingly across the node (logging_test), so maybe not here.
+      refute log =~ "terminating"
       assert eventually(fn -> Tether.peers(listener) == [] end, 3_000)
       GenServer.stop(listener)
     end

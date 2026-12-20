@@ -11,7 +11,7 @@ defmodule Tether.Listener do
          versions: [1, 2],
          handler: Coffee.Headquarters,
          port: 4100,
-         secret: {System, :fetch_env!, ["HQ_SECRET"]},
+         secret: {System, :fetch_env!, ["COFFEE_SECRET"]},
          authenticate: fn hello -> {:ok, hello.shop} end}
       ]
 
@@ -52,8 +52,8 @@ defmodule Tether.Listener do
   whatever supervises it to start it again.
 
   Which peer is connected under which id is kept in an Elixir `Registry`,
-  under `{listener, id}`, so `peers/1`, `whereis/2` and `address/1` read it
-  without asking any of the listener's processes. A peer can be named
+  under `{listener, id}`, so `Tether.peers/1`, `Tether.whereis/2` and
+  `Tether.address/1` read it without asking any of the listener's processes. A peer can be named
   `{:via, Tether.Listener, {listener, id}}`.
 
   ## Who may connect
@@ -295,10 +295,8 @@ defmodule Tether.Listener do
   @spec name(pid(), :registrar | :peers) :: {:via, Registry, {atom(), term()}}
   def name(sup, part), do: {:via, Registry, {@names, {part, sup}}}
 
-  @doc """
-  Where it listens: its port; for `:local` its path, for `:memory` its
-  address. nil for a listener that is not running.
-  """
+  @doc false
+  # Tether.address/1.
   @spec port(Tether.listener()) :: Tether.Transport.where() | nil
   def port(listener) do
     case listening(listener) do
@@ -307,7 +305,8 @@ defmodule Tether.Listener do
     end
   end
 
-  @doc "Connected peers: `[{id, pid}]`; none for a listener that is not running."
+  @doc false
+  # Tether.peers/1.
   @spec peers(Tether.listener()) :: [{term(), Tether.peer()}]
   def peers(listener) do
     case listening(listener) do
@@ -319,7 +318,8 @@ defmodule Tether.Listener do
     end
   end
 
-  @doc "The peer connected under `id`, or nil (as for a listener that is not running)."
+  @doc false
+  # Tether.whereis/2.
   @spec whereis(Tether.listener(), term()) :: Tether.peer() | nil
   def whereis(listener, id) do
     with {sup, _where} <- listening(listener),
@@ -442,14 +442,7 @@ defmodule Tether.Listener.Registrar do
     # What `secret:` and `identity:` were given as is called here, to
     # check what it gives and to listen with it; what this process keeps
     # for its peers is the options as given (each peer calls them too).
-    opts =
-      if Tether.Options.deferred?(given) do
-        resolved = Tether.Options.resolve(given, [:secret, :identity])
-        Tether.Options.check_resolved!(resolved)
-        resolved
-      else
-        given
-      end
+    opts = Tether.Options.resolved!(given)
 
     # Tried once: Tether.Listener.start_link/1 waits for a predecessor
     # that still holds the address, and starts again.

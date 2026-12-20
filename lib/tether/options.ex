@@ -33,6 +33,8 @@ defmodule Tether.Options do
   # Tether.Handshake takes it.
   @max_window 1_000_000
   @max_window_bytes 1_152_921_504_606_846_976
+  # The most a frame's length says on the wire: 32 bits.
+  @max_frame 4_294_967_295
 
   # No more than a timer can wait (2^32 - 1 ms, 49 days).
   @max_ms 4_294_967_295
@@ -324,7 +326,7 @@ defmodule Tether.Options do
     },
     max_frame_bytes: %{
       side: :both,
-      check: {:count, 1, :none},
+      check: {:count, 1, @max_frame},
       default: Transport.Options.default(:max_frame_bytes),
       limit: true,
       group: "Limits",
@@ -454,23 +456,6 @@ defmodule Tether.Options do
   @keys Keyword.keys(@schema)
   @public for {key, spec} <- @schema, !spec[:internal], do: key
   @specs Map.new(@schema)
-
-  # Names that were options before (docs/upgrading.md): named in the
-  # refusal, so a configuration written for them says what to write now.
-  @renamed %{
-    heartbeat: :heartbeat_ms,
-    dead_after: :dead_after_ms,
-    shutdown_grace: :shutdown_grace_ms,
-    backoff: :backoff_ms,
-    max_frame: :max_frame_bytes,
-    max_hello: :max_hello_bytes,
-    max_send_queue: :max_send_queue_bytes,
-    call_timeout: :call_handler_timeout,
-    cast_timeout: :cast_handler_timeout,
-    unencrypted: :network_encrypts,
-    contract: :protocol,
-    router: :handler
-  }
 
   # `inspect/1` of it never shows a secret or a key.
   @derive {Inspect, except: [:secret, :identity]}
@@ -647,20 +632,14 @@ defmodule Tether.Options do
   end
 
   defp suggestion(key) do
-    case @renamed do
-      %{^key => now} ->
-        " (it is #{now}: now, see docs/upgrading.md)"
+    name = Atom.to_string(key)
 
-      _ ->
-        name = Atom.to_string(key)
+    {best, score} =
+      @public
+      |> Enum.map(&{&1, String.jaro_distance(name, Atom.to_string(&1))})
+      |> Enum.max_by(&elem(&1, 1))
 
-        {best, score} =
-          @public
-          |> Enum.map(&{&1, String.jaro_distance(name, Atom.to_string(&1))})
-          |> Enum.max_by(&elem(&1, 1))
-
-        if score >= 0.8, do: " (did you mean #{best}:?)", else: ""
-    end
+    if score >= 0.8, do: " (did you mean #{best}:?)", else: ""
   end
 
   # Defaults worked out from the other options, once those are known.
@@ -989,6 +968,22 @@ defmodule Tether.Options do
     do: raise(ArgumentError, "#{key}: was given as a function, which gave nil")
 
   defp gave!(_key, value), do: value
+
+  @doc """
+  The options with a `secret:` or `identity:` given as a function called
+  and checked, in the process that calls this. Options given outright
+  come back as they are.
+  """
+  @spec resolved!(t()) :: t()
+  def resolved!(%__MODULE__{} = options) do
+    if deferred?(options) do
+      resolved = resolve(options, [:secret, :identity])
+      check_resolved!(resolved)
+      resolved
+    else
+      options
+    end
+  end
 
   @doc """
   What `check_together!/2` could not check while `secret:` or `identity:`

@@ -13,8 +13,8 @@ defmodule Tether.MixProject do
       # first that runs on OTP 27. CI runs the packaged examples on both runtimes.
       elixir: "~> 1.17",
       description:
-        "Bidirectional calls and casts between Elixir and Erlang applications over a supervised " <>
-          "connection, with backpressure and automatic reconnects.",
+        "Call, cast and watch a connection between two Elixir or Erlang applications that " <>
+          "don't trust each other. It reconnects by itself and tells you whether a call ever left.",
       package: package(),
       source_url: @source_url,
       homepage_url: @source_url,
@@ -34,12 +34,7 @@ defmodule Tether.MixProject do
       docs: [
         main: "readme",
         source_ref: "v#{@version}",
-        # docs/upgrading.md is for one application moving its pinned
-        # commit, not for Hex.
-        extras: [
-          "README.md",
-          "CHANGELOG.md" | Path.wildcard("docs/*.md") -- ["docs/upgrading.md"]
-        ],
+        extras: ["README.md", "CHANGELOG.md" | Path.wildcard("docs/*.md")],
         # Only what an application calls or configures is published; every
         # other module is `@moduledoc false`.
         groups_for_modules: [
@@ -51,7 +46,6 @@ defmodule Tether.MixProject do
             Tether.Transport.TCP,
             Tether.Transport.Local,
             Tether.Transport.InMemory,
-            Tether.Transport.Memory,
             Tether.Transport.Options
           ],
           Operations: [Tether.Authority, Tether.Telemetry]
@@ -75,8 +69,7 @@ defmodule Tether.MixProject do
           "Tether.Peer",
           "Tether.Peer.Core",
           "Tether.Running",
-          "Tether.Sealed",
-          "Tether.Sealed.t/0",
+          "Tether.Transport.Memory",
           "Tether.Watch"
         ]
       ]

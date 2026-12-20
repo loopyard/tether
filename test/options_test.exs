@@ -88,17 +88,10 @@ defmodule Tether.OptionsTest do
       end
     end
 
-    test "a name an option had before says what it is now" do
-      for {old, new, value} <- [
-            {:heartbeat, :heartbeat_ms, 100},
-            {:call_timeout, :call_handler_timeout, 100},
-            {:unencrypted, :network_encrypts, :network_encrypts},
-            {:contract, :protocol, Greeter},
-            {:router, :handler, Greeter}
-          ] do
-        assert_raise ArgumentError, ~r/#{old}:.*#{new}:/, fn ->
-          Tether.connect(client([{old, value}]))
-        end
+    # A frame's length is 32 bits on the wire.
+    test "a frame size the wire's length can't say is refused" do
+      assert_raise ArgumentError, ~r/max_frame_bytes:/, fn ->
+        Tether.connect(client(max_frame_bytes: 5_000_000_000))
       end
     end
 

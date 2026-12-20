@@ -36,13 +36,13 @@ would not have chosen, makes the proofs fail and the connection is
 refused. That holds wherever the proofs do: with a `secret:`, or over
 TLS with certificates that are checked.
 
-## What Tether no longer checks for you
+## What Tether doesn't check
 
-There is no contract. Tether lets through plain data within the frame
+Tether lets through plain data within the frame
 size, 16 deep at most, and that is all it knows about a message. Not
 checked: a field's type or size, the shape of a reply, the fields of a
 hello, or which side may send what. The guards in each handler clause
-are the checks now, and so is the `case` around each reply.
+are the checks, and so is the `case` around each reply.
 
 ## To add a message, add a clause
 

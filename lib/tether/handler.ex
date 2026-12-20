@@ -9,7 +9,7 @@ defmodule Tether.Handler do
 
         @impl true
         def handle_call({:charge, card, cents}, peer) when is_binary(card) and cents in 1..50_000,
-          do: Coffee.Cards.charge(card, cents, peer.id)
+          do: Coffee.GiftCards.charge(card, cents, peer)
 
         @impl true
         def handle_cast({:sale, till, cents}, peer) when is_integer(cents),
@@ -57,7 +57,9 @@ defmodule Tether.Handler do
   ## No state, and its own process
 
   Each call runs in a process of its own, at most `max_calls:` at a time,
-  and is stopped at its caller's deadline or `call_handler_timeout:`. Casts
+  and is stopped at its caller's deadline or `call_handler_timeout:`, and
+  when its connection ends: hand work that must not stop halfway to a
+  process of your own. Casts
   run one at a time, in the order they were sent. Nothing is kept between
   one message and the next: a handler that needs to remember sends the
   message to a process of yours that does.

@@ -72,8 +72,8 @@ plain TCP off loopback is refused.
 Encryption is part of the link, under everything else. TLS wraps the
 socket; the handshake reads keying material from the TLS session to tie
 its proof to it (`Tether.Transport.binding/1`); nothing above notices.
-That's how a stronger link can be added later (mutual TLS, a
-WebSocket for networks that only carry HTTPS) without changing a
+That's how another link can be added later (a WebSocket, for
+networks that only carry HTTPS) without changing a
 handler or a test above the link.
 
 ## A link of your own
@@ -98,8 +98,9 @@ built-in links' helpers in `Tether.Transport.Options` are there to
 make its sockets behave like theirs.
 
 `Tether.Transport.identity/1` says who the other end is, as the link
-knows it: over TLS, the certificate it presented, if any. Nothing in
-Tether acts on it yet.
+knows it: over TLS, the certificate it presented, if any. An
+`authenticate:` of two arguments is given it, with `name:` and
+`fingerprint:` when the certificate was checked against your root.
 
 ## Telling which is which
 

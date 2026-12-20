@@ -12,7 +12,7 @@ defmodule Tether.Client do
          handler: Coffee.Shop,
          host: "hq.example",
          port: 4100,
-         secret: {System, :fetch_env!, ["HQ_SECRET"]},
+         secret: {System, :fetch_env!, ["COFFEE_SECRET"]},
          hello: %{shop: "Main Street"}}
       ]
 

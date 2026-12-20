@@ -294,6 +294,15 @@ defmodule Tether.CastTest do
       assert_receive {:revoked, "x.example"}
     end
 
+    test "a message that is not plain data goes to no one, and says so" do
+      listener = listen()
+      connect(listener, hello: %{id: "a"})
+
+      assert eventually(fn -> length(Tether.peers(listener)) == 1 end)
+      assert {:error, {:invalid, _}} = Tether.broadcast(listener, {:revoke, self()})
+      refute_receive {:revoked, _}, 50
+    end
+
     # Peers are told side by side: one too busy to take a cast holds up
     # no peer after it.
     test "peers too busy to take it hold up no one else" do

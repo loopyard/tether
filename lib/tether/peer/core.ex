@@ -1125,7 +1125,7 @@ defmodule Tether.Peer.Core do
            log(
              core,
              :warning,
-             "tether: #{core.name}: a cast is missing before number #{inspect(seq)}"
+             "tether: #{core.name}: a cast is missing before number #{number(seq)}"
            )}
       end
     end
@@ -1964,6 +1964,11 @@ defmodule Tether.Peer.Core do
 
     emit(core, {:telemetry, event, meta, args})
   end
+
+  # A number the other end sent, for a log line: it chose it, so one that
+  # would not fit a line is not printed.
+  defp number(n) when is_integer(n) and n >= 0 and n < 0x10000000000000000, do: n
+  defp number(_), do: "(not a cast's number)"
 
   defp emit(core, effect), do: %{core | out: [effect | core.out]}
 end
