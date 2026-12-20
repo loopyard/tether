@@ -214,7 +214,7 @@ defmodule Tether.RevisionsTest do
         {:request, {self(), :d}, {:cast, big, 5_000}, 0}
       ])
 
-    {_client, beat} = go(client, [{:heartbeat, 15_000}])
+    {client, beat} = go(client, [{:heartbeat, 15_000}])
 
     {server, _} =
       go(core(:server), [
@@ -245,7 +245,47 @@ defmodule Tether.RevisionsTest do
         {:data, Codec.encode({:ping, 1, 0}), 0}
       ])
 
-    sent(said ++ calls ++ beat ++ replies) ++ [{"part", Writer.part_head(3) <> <<1, 2, 3>>}]
+    sent(said ++ calls ++ beat ++ replies ++ streams(revision, client, server)) ++
+      [{"part", Writer.part_head(3) <> <<1, 2, 3>>}]
+  end
+
+  # Revision 6 on: a stream the client opens and the server accepts,
+  # bytes, credit, an end and a reset on it, and one refused.
+  defp streams(revision, _client, _server) when revision < 6, do: []
+
+  defp streams(_revision, client, server) do
+    open = Codec.encode({:file, "a"})
+
+    {client, opened} =
+      go(client, [{:request, {self(), :e}, {:stream_open, open, 5_000}, 0}])
+
+    {server, accepted} =
+      go(server, [
+        {:data, Codec.encode({:open, 1, open, 4}), 0},
+        {:stream_decided, 1, 1, {:accept, self()}}
+      ])
+
+    {server, refused} =
+      go(server, [
+        {:data, Codec.encode({:open, 3, open, 4}), 0},
+        {:stream_decided, 1, 3, {:refuse, Codec.encode(:busy)}}
+      ])
+
+    {_client, sending} =
+      go(client, [
+        {:data, Codec.encode({:accept, 1, 4}), 0},
+        {:request, {self(), :f}, {:stream_send, 1, 1, "abc", 5_000}, 0},
+        {:request, {self(), :g}, {:stream_close, 1, 1}, 0}
+      ])
+
+    {_server, reading} =
+      go(server, [
+        {:data, Codec.encode({:bytes, 1, "abc"}), 0},
+        {:request, {self(), :h}, {:stream_recv, 1, 1, 5_000}, 0},
+        {:request, {self(), :i}, {:stream_reset, 1, 1, Codec.encode(:enough)}, 0}
+      ])
+
+    opened ++ accepted ++ refused ++ sending ++ reading
   end
 
   # The first frame of each kind, named by its tag (and `.parts` for one
@@ -255,9 +295,15 @@ defmodule Tether.RevisionsTest do
     |> Enum.flat_map(fn
       {:send, envelope, bytes} -> [{name(envelope), bytes}]
       {:send_parts, envelope, bytes, _message} -> [{name(envelope) <> ".parts", bytes}]
+      {:send_stream, _id, data, _size} -> [lane(IO.iodata_to_binary(data))]
       _ -> []
     end)
     |> Enum.uniq_by(&elem(&1, 0))
+  end
+
+  defp lane(bytes) do
+    {:ok, envelope} = Codec.decode(bytes)
+    {name(envelope), bytes}
   end
 
   defp name(tag) when is_atom(tag), do: Atom.to_string(tag)
@@ -287,7 +333,9 @@ defmodule Tether.RevisionsTest do
       linger: 1_000,
       flush: 500,
       big_frame: 65_536,
-      max_frame: 1_048_576
+      max_frame: 1_048_576,
+      max_streams: 1,
+      stream_window: 4
     })
   end
 

@@ -176,11 +176,16 @@ defmodule Tether.Handshake do
   #      other side has never loaded fails alone. A server with no
   #      version in common says its own: {:refused, :no_common_version,
   #      versions}.
-  @revision 5
+  #   6: streams (`Tether.Stream`): seven frames after the handshake,
+  #      `{:open, id, open, window}`, `{:accept, id, window}`,
+  #      `{:refuse, id, reason}`, `{:bytes, id, bytes}`, `{:credit, id,
+  #      n}`, `{:end, id}` and `{:reset, id, reason}`. The handshake is
+  #      revision 5's: only what may be said once it is done is new.
+  @revision 6
   # The revisions this build speaks, smallest first. A build that speaks
   # a newer one keeps the one before it here for as long as peers that
   # speak only that are running.
-  @revisions [@revision]
+  @revisions [5, @revision]
   @any 0xFFFFFFFF
 
   # How many versions a side may say it speaks, how big one may be (what
@@ -227,6 +232,15 @@ defmodule Tether.Handshake do
   @spec revisions() :: [revision(), ...]
   def revisions, do: @revisions
 
+  # This build's revisions, or those the options say to speak in their
+  # place (`revisions:`, internal: a test being an older build).
+  defp spoken(opts) do
+    case Options.get(opts, :revisions) do
+      nil -> @revisions
+      revisions -> revisions
+    end
+  end
+
   @doc """
   The client's side, on a transport just connected: says hello with the
   revisions and the versions it speaks, checks the server's proof and
@@ -269,7 +283,8 @@ defmodule Tether.Handshake do
              secret: non_neg_integer()
            }}
           | {:error, term()}
-  def client(t, opts, hello, instance), do: client(t, opts, hello, instance, @revisions)
+  def client(t, opts, hello, instance),
+    do: client(t, opts, hello, instance, spoken(opts))
 
   @doc """
   As `client/4`, speaking `revisions` (smallest first) in place of this
@@ -598,7 +613,8 @@ defmodule Tether.Handshake do
            }}
           | {:refuse, tuple(), atom()}
           | {:error, term()}
-  def server(t, opts, hello, callbacks), do: server(t, opts, hello, callbacks, @revisions)
+  def server(t, opts, hello, callbacks),
+    do: server(t, opts, hello, callbacks, spoken(opts))
 
   @doc "As `server/4`, speaking `revisions` in place of this build's own: for tests, as `client/5`."
   @spec server(Transport.t(), keyword() | struct(), map(), callbacks(), [revision(), ...]) ::

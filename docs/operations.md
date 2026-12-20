@@ -199,6 +199,8 @@ Every table and queue has a limit, so nothing a peer does can make a connection 
 | `max_waiting` | 10,000 | Your `call/3` (or `sync/2`) returns `:busy` |
 | `max_listener_bytes` | 1 GB, or `max_call_bytes` + `max_cast_bytes` if that is more | The bytes of their clients' calls being handled and casts not yet handled, as they came, that all of a listener's connections hold together (`held_bytes` in `listener_info/1`). A call that would go past it is answered `:busy` and its caller given `{:remote, :busy}`; a connection whose cast would go past it is closed as `:overloaded`, and its client given its casts back. At least `max_frame_bytes` |
 | `max_send_queue_bytes` | 8 MB, or `max_frame_bytes` if that is more | Your `call/3` or `cast/3` returns `:busy`, nothing queued; replies, acknowledgements and heartbeats are queued anyway, and past twice it the connection is closed as `:overloaded` |
+| `max_streams` | 32 | Streams open on a connection, opened by either side: your `Tether.Stream.open/3` returns `:busy`, and the other side's is refused `:busy` |
+| `stream_window_bytes` | 1 MB | Bytes of a stream this side holds unread; the other side sends no more until they are read, and one that does is closed as `:overloaded`. On a listener, each stream a client opens takes its window from `max_listener_bytes` while it is open, and is refused `:busy` past it |
 | `send_timeout` | `dead_after_ms` (45 s) | A write the other side doesn't take is given up, and the connection ends. Over TCP, TLS and `:local`, a frame is written 64 KB at a time, so this is a limit on each 64 KB and not on a whole frame |
 | `call_handler_timeout` | 60 s | A handler of the other side's call is stopped, and its caller told `:timeout`; sooner if the caller's own time runs out, then without a word |
 | `cast_handler_timeout` | 60 s | A cast handler still running ends the connection as `:stuck`; the sender gets its unacknowledged casts back |
@@ -221,10 +223,11 @@ Each limit above bounds one thing a connection holds. Added up, with the default
 |---|---|---|
 | The other side's casts not yet handled, as they came (`max_cast_bytes`) | 16 MB | these two together: `max_listener_bytes` (1 GB) |
 | The other side's calls being handled, as they came (`max_call_bytes`) | 16 MB | |
+| Streams' bytes not yet read (`max_streams` times `stream_window_bytes`) | 32 MB | streams clients open, within `max_listener_bytes` too |
 | This side's casts not yet acknowledged, kept as the frames they went as (`max_cast_bytes`) | 16 MB | times `max_peers` |
 | Frames waiting to be written: replies and acknowledgements go past `max_send_queue_bytes` up to twice it | 16 MB | times `max_peers` |
 | The frame being read, a reply coming in parts, and the socket's buffer | 3 MB | times `max_peers` |
-| In all | about 67 MB | |
+| In all | about 99 MB | |
 
 The first two rows are what clients make a listener hold, and a thousand connections each within its own limits could together hold a thousand times them. So a listener holds them all to one number, `max_listener_bytes`. A call that would go past it is answered `:busy`, as at a connection's own limits, and its caller is given `{:remote, :busy}`. A cast can't be turned away (the window it came in was already given), so the connection it came on is closed as `:overloaded`, and its client is given back the casts that were not acknowledged. `held_bytes` in `Tether.listener_info/1` says how much is held now. The other rows are per connection: the casts this side sent and the replies its handlers gave are this side's own doing, and the frame being read is bounded by `max_frame_bytes`.
 
@@ -236,5 +239,5 @@ The connection's own process decodes only envelopes, and a big frame there must 
 
 ### With 96 MB frames
 
-With `max_frame_bytes: 96 MB`, as Loopyard's server has, the byte limits default to one frame each, so the table is about 670 MB a connection before any expansion, and `max_listener_bytes` is 1 GB. For a listener with 1,000 peers, that is at most 1 GB of what clients sent, 16 GB once decoded, plus up to about 480 MB a connection of what it sent and the frame it is reading. That part is per connection: a thousand clients each sending a 96 MB frame at once are each held to their own `max_frame_bytes`, not to the listener's. Set `max_peers` with that in mind; `max_peers_per_address` keeps one address from taking them all.
+With `max_frame_bytes: 96 MB`, as Loopyard's server has, the byte limits default to one frame each, so the table is about 700 MB a connection before any expansion, and `max_listener_bytes` is 1 GB. For a listener with 1,000 peers, that is at most 1 GB of what clients sent, 16 GB once decoded, plus up to about 480 MB a connection of what it sent and the frame it is reading. That part is per connection: a thousand clients each sending a 96 MB frame at once are each held to their own `max_frame_bytes`, not to the listener's. Set `max_peers` with that in mind; `max_peers_per_address` keeps one address from taking them all.
 

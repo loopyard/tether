@@ -140,7 +140,7 @@ defmodule Tether.WireDocTest do
         hex(
           Codec.encode({:hello, pack([5]), "tiny", pack([1, 2]), <<1_048_576::32>>, nonce(0x11)})
         ),
-      "frame.refused.handshake" => hex(Codec.encode({:refused, :handshake, pack([5])}))
+      "frame.refused.handshake" => hex(Codec.encode({:refused, :handshake, pack([5, 6])}))
     }
   end
 
@@ -396,8 +396,8 @@ defmodule Tether.WireDocTest do
 
     # Each side's revisions as the page packs them, and the pick; and
     # the largest frame each reads, 4 bytes.
-    assert crevisions == pack([5]) and srevisions == pack([5]) and revision == 5
-    assert client.revision == 5 and server.revision == 5
+    assert crevisions == pack([5, 6]) and srevisions == pack([5, 6]) and revision == 6
+    assert client.revision == 6 and server.revision == 6
     assert cframe == 1_048_576 and sframe == 2_097_152
     assert client.max_frame_bytes == sframe and server.max_frame_bytes == cframe
     {:proof, proof_mac, proof_bytes} = proof
@@ -445,8 +445,8 @@ defmodule Tether.WireDocTest do
 
                  t =
                    Canonical.encode(
-                     {5, [5], [5], "tiny", [1], [1], 1, 1_048_576, 1_048_576, nonce(0x11), snonce,
-                      ""}
+                     {5, [5], [5, 6], "tiny", [1], [1], 1, 1_048_576, 1_048_576, nonce(0x11),
+                      snonce, ""}
                    )
 
                  send(self(), {:t, t})
@@ -473,7 +473,7 @@ defmodule Tether.WireDocTest do
   test "the server takes the page's hello of a later revision too, and reads this revision's fields" do
     bytes = unhex(vectors()["frame.hello.later"])
 
-    assert {:hello, <<5::32, 6::32>>, "tiny", _, _, _, "more"} = decode!(bytes)
+    assert {:hello, <<5::32, 7::32>>, "tiny", _, _, _, "more"} = decode!(bytes)
 
     assert {:ok, %{version: 2, revision: 5}} =
              serve([versions: [1, 2, 3]], callbacks(), [
@@ -498,7 +498,7 @@ defmodule Tether.WireDocTest do
       refused.([], callbacks(), [
         :erlang.term_to_binary({:hello, 5, String.duplicate("a", 1_000)}, compressed: 9)
       ]),
-      refused.([], callbacks(), [hello(revisions: pack([6]))]),
+      refused.([], callbacks(), [hello(revisions: pack([7]))]),
       refused.([], callbacks(), [Codec.encode({:nope})]),
       refused.([], callbacks(), [hello(name: "other")]),
       refused.([], callbacks(), [hello(versions: pack([2, 3]))]),
@@ -516,7 +516,7 @@ defmodule Tether.WireDocTest do
 
     # With no revision in common the server says its own, in the frame
     # the page gives, byte for byte.
-    assert {:refuse, none, :handshake} = serve([], callbacks(), [hello(revisions: pack([6, 7]))])
+    assert {:refuse, none, :handshake} = serve([], callbacks(), [hello(revisions: pack([7, 8]))])
     assert hex(Codec.encode(none)) == vectors()["frame.refused.handshake"]
 
     assert "server" ==
@@ -580,7 +580,7 @@ defmodule Tether.WireDocTest do
     version: 1,
     their_hello: %{},
     window: {1_000, 16_777_216},
-    revision: 5,
+    revision: 6,
     max_frame_bytes: 1_048_576,
     id: :shop,
     assigns: %{}
@@ -812,6 +812,45 @@ defmodule Tether.WireDocTest do
       {:replaced, [{Handshake.replaced_frame(@secret, "t"), nil}]} | made
     ]
 
+    # A stream, each side: this side opens one, and the other accepts
+    # one, refuses one (over its max_streams), sends, credits, ends and
+    # resets.
+    {_client, effects} = Core.handle(client, open_request())
+    made = [{:open, sent(effects)} | made]
+    {server, _} = up(:server, max_streams: 1, stream_window: 8)
+    {server, effects} = Core.handle(server, data({:open, 1, Codec.encode(:echo), 4}))
+
+    [{:start_stream_handler, conn, 1, _, _}] =
+      for {:start_stream_handler, _, _, _, _} = e <- effects, do: e
+
+    {server, effects} = Core.handle(server, {:stream_decided, conn, 1, {:accept, self()}})
+    made = [{:accept, sent(effects)} | made]
+    {server, effects} = Core.handle(server, data({:open, 3, Codec.encode(:echo), 4}))
+    made = [{:refuse, sent(effects)} | made]
+    {server, _} = Core.handle(server, data({:credit, 1, 4}))
+
+    {server, effects} =
+      Core.handle(server, {:request, caller(), {:stream_send, 1, conn, "abcd", :infinity}, 0})
+
+    made = [{:bytes, lane(effects)} | made]
+    {server, _} = Core.handle(server, data({:bytes, 1, "wxyz"}))
+
+    {server, effects} =
+      Core.handle(server, {:request, caller(), {:stream_recv, 1, conn, :infinity}, 0})
+
+    made = [{:credit, sent(effects)} | made]
+    {server, effects} = Core.handle(server, {:request, caller(), {:stream_close, 1, conn}, 0})
+    made = [{:end, lane(effects)} | made]
+
+    {_server, effects} =
+      Core.handle(server, {:request, caller(), {:stream_reset, 1, conn, Codec.encode(:no)}, 0})
+
+    made = [{:reset, lane(effects)} | made]
+
+    for tag <- [:open, :accept, :refuse, :bytes, :credit, :end, :reset] do
+      assert made[tag] != [], "no #{tag} was made"
+    end
+
     for {tag, frames} <- made, {envelope, _bytes} <- frames do
       assert Map.has_key?(documented, shape_of(envelope)),
              "#{inspect(envelope)} (#{tag}) is not on the page"
@@ -829,7 +868,14 @@ defmodule Tether.WireDocTest do
       {:ping, 3} => {:ping, 0, 0},
       {:pong, 3} => {:pong, 0, 0},
       {:replaced, 2} => {:replaced, :binary.copy(<<0>>, 32)},
-      {:part, 2} => {:part, "x"}
+      {:part, 2} => {:part, "x"},
+      {:open, 4} => {:open, :theirs, Codec.encode(:echo), 65_536},
+      {:accept, 3} => {:accept, :mine, 65_536},
+      {:refuse, 3} => {:refuse, :mine, Codec.encode(:busy)},
+      {:bytes, 3} => {:bytes, :open, "x"},
+      {:credit, 3} => {:credit, :open, 1},
+      {:end, 2} => {:end, :open},
+      {:reset, 3} => {:reset, :open, Codec.encode(:no)}
     }
 
     assert Enum.sort(Map.keys(samples)) == Enum.sort(Map.keys(documented))
@@ -887,10 +933,40 @@ defmodule Tether.WireDocTest do
     effects
   end
 
+  # A stream's frames: an open with an id of the other side's, an
+  # accept or a refusal of one this side opened, and the rest on one
+  # this side opened and the other accepted.
+  defp take(role, envelope) when elem(envelope, 1) in [:theirs, :mine, :open] do
+    mine = if role == :client, do: 1, else: 2
+    theirs = if role == :client, do: 2, else: 1
+    {core, _} = up(role)
+    {core, _} = Core.handle(core, open_request())
+
+    core =
+      case elem(envelope, 1) do
+        :open -> core |> Core.handle(data({:accept, mine, 65_536})) |> elem(0)
+        _ -> core
+      end
+
+    id = if elem(envelope, 1) == :theirs, do: theirs, else: mine
+    {_, effects} = Core.handle(core, data(put_elem(envelope, 1, id)))
+    effects
+  end
+
   defp take(role, envelope) do
     {core, _} = up(role)
     {_, effects} = Core.handle(core, data(envelope))
     effects
+  end
+
+  defp open_request, do: {:request, caller(), {:stream_open, Codec.encode(:echo), 5_000}, 0}
+
+  # What went in a stream's lane, as {envelope, bytes}.
+  defp lane(effects) do
+    for {:send_stream, _id, data, _size} <- effects do
+      bytes = IO.iodata_to_binary(data)
+      {Codec.decode(bytes) |> elem(1), bytes}
+    end
   end
 
   test "the fail reasons on the page are the ones a caller takes" do

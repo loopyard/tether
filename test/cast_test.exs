@@ -709,7 +709,8 @@ defmodule Tether.CastTest do
       nonce = :crypto.strong_rand_bytes(32)
       :ok = Wire.send_term(s, Wire.hello("cast", [1], nonce))
 
-      {:ok, {:welcome, 5, <<5::32>>, 1, versions, <<1_048_576::32>>, theirs, server_nonce, mac}} =
+      {:ok,
+       {:welcome, 6, <<5::32, 6::32>>, 1, versions, <<1_048_576::32>>, theirs, server_nonce, mac}} =
         Wire.recv_term(s)
 
       assert Wire.unpack(versions) == [1]
@@ -718,7 +719,8 @@ defmodule Tether.CastTest do
       # sides' largest frames.
       transcript =
         Tether.Canonical.encode(
-          {5, [5], [5], "cast", [1], [1], 1, 1_048_576, 1_048_576, nonce, server_nonce, <<>>}
+          {6, [5, 6], [5, 6], "cast", [1], [1], 1, 1_048_576, 1_048_576, nonce, server_nonce,
+           <<>>}
         )
 
       framed = [<<byte_size(transcript)::32>>, transcript]
@@ -727,7 +729,7 @@ defmodule Tether.CastTest do
       # Without the revision, the proof is not over the same T.
       old =
         Tether.Canonical.encode(
-          {[5], [5], "cast", [1], [1], 1, 1_048_576, 1_048_576, nonce, server_nonce, <<>>}
+          {[5, 6], [5, 6], "cast", [1], [1], 1, 1_048_576, 1_048_576, nonce, server_nonce, <<>>}
         )
 
       old = [<<byte_size(old)::32>>, old]

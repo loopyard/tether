@@ -25,15 +25,15 @@ defmodule Tether.Test.Wire do
         name,
         versions \\ [1],
         nonce \\ :crypto.strong_rand_bytes(32),
-        revisions \\ [revision()]
+        revisions \\ [5, revision()]
       ),
       do: {:hello, pack(revisions), name, pack(versions), max_frame(), nonce}
 
-  @doc "The handshake's revision, as a real peer of this build says it."
-  def revision, do: 5
+  @doc "The handshake's revision, the newest a real peer of this build speaks."
+  def revision, do: 6
 
   @doc "The revisions a real peer of this build says it speaks, as they go on the wire."
-  def revisions, do: pack([revision()])
+  def revisions, do: pack([5, revision()])
 
   @doc "The largest frame a side reads, as it says it: 32 bits (a real peer's default, 1 MB)."
   def max_frame(bytes \\ 1_048_576), do: <<bytes::32>>

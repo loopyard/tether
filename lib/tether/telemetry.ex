@@ -27,7 +27,10 @@ defmodule Tether.Telemetry do
       `:cast_window` (the casts not yet acknowledged, by count or bytes)
       or `:max_send_queue_bytes`; or the other side's call was answered
       busy (`:call_in`), at `:max_calls`, `:max_call_bytes` or (all of a
-      listener's connections together) `:max_listener_bytes`.
+      listener's connections together) `:max_listener_bytes`; or this
+      side's `Tether.Stream.open/3` was not sent (`:stream`), at
+      `:max_streams` or `:max_send_queue_bytes`; or the other side's
+      stream was refused `:busy` (`:stream_in`) at `:max_listener_bytes`.
     * `[:tether, :call, :start | :stop]`: a call this side made was
       sent, and then answered, failed, timed out, was cut off, or its
       caller went away. The pair is the one `:telemetry.span/3` gives,
@@ -50,14 +53,29 @@ defmodule Tether.Telemetry do
       Metadata: `:name`, `:role`, `:id`.
     * `[:tether, :refused]`: something the other side sent was refused.
       Measurements: `%{count: 1}`. Metadata: `:name`, `:role`, `:id`, `:version`,
-      `:what` (`:hello`, `:call`, `:cast` or `:reply`), `:reason`: for a
-      hello, why the handshake refused it; `:said_again` for a call's
+      `:what` (`:hello`, `:call`, `:cast`, `:reply` or `:stream`),
+      `:reason`: for a hello, why the handshake refused it; for a stream
+      the other side opened, the name of the reason it was refused (the
+      handler's, or `:busy`, `:raised`, `:bad_reply`, `:not_understood`,
+      `:no_handler`); `:said_again` for a call's
       number repeated; `:not_plain`
       for a message that is not plain data, `:undecodable` for one whose
       bytes this side can't decode (an atom its code has never loaded,
       most often: the other side's code is newer), `:not_understood` for
       one no clause of this side's handler matched, `:no_handler` on a
       side with none.
+    * `[:tether, :stream, :open]`: a stream was accepted
+      (`Tether.Stream`). Measurements: `%{count: 1}`. Metadata: `:name`,
+      `:role`, `:id`, `:version`, `:open` (the name of what it was
+      opened with, as a message's), `:side` (`:opened` by this side, or
+      `:accepted` by it).
+    * `[:tether, :stream, :close]`: a stream that was open is over.
+      Measurements: `:duration` (native time units), `:bytes_in`,
+      `:bytes_out` (of the stream's own bytes). Metadata as for
+      `:open`, and `:reason`: `:normal` (both directions closed and
+      read), `:reset` (by this side), `:remote_reset`, `:closed` (its
+      owner ended, the other direction still open), `:owner_down`,
+      `:timeout` (a send waited too long) or `:disconnected`.
     * `[:tether, :handler, :start | :stop | :exception]`: a handler of
       this side's ran, in the process it runs in, through
       `:telemetry.span/3`. Metadata: `:name`, `:role`, `:id`, `:what`
@@ -134,7 +152,7 @@ defmodule Tether.Telemetry do
   end
 
   @doc false
-  @spec busy(map(), :call | :cast | :sync | :call_in, atom()) :: :ok
+  @spec busy(map(), :call | :cast | :sync | :call_in | :stream | :stream_in, atom()) :: :ok
   def busy(state, what, limit) do
     :telemetry.execute(
       [:tether, :busy],
@@ -196,6 +214,39 @@ defmodule Tether.Telemetry do
   @spec handler_meta(map()) :: map()
   def handler_meta(state), do: Map.take(state, [:name, :role, :id])
 
+  # A stream accepted, by this side's handler or the other side's.
+  @doc false
+  @spec stream_open(map(), atom(), :opened | :accepted) :: :ok
+  def stream_open(state, open, side) do
+    :telemetry.execute(
+      [:tether, :stream, :open],
+      %{count: 1},
+      meta(state, %{open: open, side: side})
+    )
+  end
+
+  # A stream over: how long it was open (from `at`, as the core read its
+  # clock, in milliseconds), its bytes each way, and why it ended.
+  @doc false
+  @spec stream_close(
+          map(),
+          atom(),
+          :opened | :accepted,
+          integer(),
+          non_neg_integer(),
+          non_neg_integer(),
+          atom()
+        ) :: :ok
+  def stream_close(state, open, side, at, bytes_in, bytes_out, reason) do
+    duration = System.monotonic_time() - System.convert_time_unit(at, :millisecond, :native)
+
+    :telemetry.execute(
+      [:tether, :stream, :close],
+      %{duration: duration, bytes_in: bytes_in, bytes_out: bytes_out},
+      meta(state, %{open: open, side: side, reason: reason})
+    )
+  end
+
   @doc false
   @spec unacknowledged(map(), pos_integer()) :: :ok
   def unacknowledged(state, count) do
@@ -203,7 +254,7 @@ defmodule Tether.Telemetry do
   end
 
   @doc false
-  @spec refused(map(), :hello | :call | :cast | :reply, term()) :: :ok
+  @spec refused(map(), :hello | :call | :cast | :reply | :stream, term()) :: :ok
   def refused(state, what, reason) do
     :telemetry.execute(
       [:tether, :refused],

@@ -132,7 +132,7 @@ defmodule Tether.OptionsTest do
       end
 
       error = assert_raise ArgumentError, fn -> Tether.listen(listener(handler: Enum)) end
-      assert error.message =~ "Enum has neither handle_call/2 nor handle_cast/2"
+      assert error.message =~ "Enum has none of handle_call/2, handle_cast/2 and handle_stream/2"
       assert error.message =~ "Tether.Handler"
     end
 

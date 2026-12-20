@@ -248,7 +248,9 @@ defmodule Tether.Peer do
         linger: @linger_ms,
         flush: @flush_ms,
         big_frame: @big_frame,
-        max_frame: opts.max_frame_bytes
+        max_frame: opts.max_frame_bytes,
+        max_streams: opts.max_streams,
+        stream_window: opts.stream_window_bytes
       })
 
     Process.flag(:trap_exit, true)
@@ -308,6 +310,12 @@ defmodule Tether.Peer do
       # The bytes each handler holds of its listener's budget
       # (Tether.Listener.Budget); a client's peer has no budget.
       held: %{},
+      # The handlers of the other side's streams: by monitor, the
+      # connection and the stream's id; by those, the process; and the
+      # window each stream holds of the listener's budget.
+      stream_tasks: %{},
+      stream_pids: %{},
+      stream_held: %{},
       # Events an effect gave rise to, taken once the effects are done;
       # and how the callback that is running is to return.
       next: [],
@@ -366,6 +374,14 @@ defmodule Tether.Peer do
 
   defp effect({:send_parts, _envelope, _bytes, _body}, state), do: state
 
+  # A stream's frame, in the stream's lane.
+  defp effect({:send_stream, id, data, size}, %{writer: writer} = state) when writer != nil do
+    Writer.stream(writer, id, data, size)
+    state
+  end
+
+  defp effect({:send_stream, _id, _data, _size}, state), do: state
+
   # Said to itself, so the connection ends after what is being handled.
   defp effect(:outbox_over, state) do
     send(self(), {:tether_outbox_over, state.transport})
@@ -379,9 +395,69 @@ defmodule Tether.Peer do
     state
   end
 
+  # A stream accepted: its handle, which names this peer.
+  defp effect({:reply, from, {:stream, id, conn}}, state) do
+    GenServer.reply(from, {:ok, %Tether.Stream{peer: self(), id: id, conn: conn}})
+    state
+  end
+
   defp effect({:reply, from, answer}, state) do
     GenServer.reply(from, answer)
     state
+  end
+
+  # Its owner is told a stream ended badly. A reason from the other side
+  # is read here: it is at most a kilobyte.
+  defp effect({:stream_tell, pid, conn, id, {:closed, why}}, state) do
+    why =
+      case why do
+        {:reset, said} -> {:reset, Tether.Stream.reason(said)}
+        why -> why
+      end
+
+    send(pid, {:tether_stream, %Tether.Stream{peer: self(), id: id, conn: conn}, {:closed, why}})
+    state
+  end
+
+  # A handler for the other side's stream, its window taken from the
+  # listener's budget first; with none left, the core is told, and
+  # refuses it.
+  defp effect({:start_stream_handler, conn, id, open, window}, state) do
+    case Budget.take(state.opts.budget, window) do
+      :ok ->
+        {:ok, pid} =
+          Task.Supervisor.start_child(state.tasks, decide(state, conn, id, open),
+            shutdown: :brutal_kill
+          )
+
+        mref = Process.monitor(pid)
+
+        %{
+          state
+          | stream_tasks: Map.put(state.stream_tasks, mref, {conn, id}),
+            stream_pids: Map.put(state.stream_pids, {conn, id}, pid),
+            stream_held: Map.put(state.stream_held, {conn, id}, window)
+        }
+
+      {:error, :busy} ->
+        follow(state, {:stream_over_budget, conn, id})
+    end
+  end
+
+  defp effect({:kill_stream_handler, conn, id}, state) do
+    case state.stream_pids do
+      %{{^conn, ^id} => pid} -> stop_task(state, pid)
+      _ -> :ok
+    end
+
+    state
+  end
+
+  # A stream is over: what its window held of the budget is given back.
+  defp effect({:stream_gone, conn, id}, state) do
+    {held, holding} = Map.pop(state.stream_held, {conn, id}, 0)
+    :ok = Budget.give(state.opts.budget, held)
+    %{state | stream_held: holding}
   end
 
   defp effect({:start_timer, tag, ms}, state),
@@ -1056,6 +1132,13 @@ defmodule Tether.Peer do
        when timeout in [:call_timeout, :sync_timeout, :handler_timeout],
        do: state |> fired(tag) |> step(tag) |> done()
 
+  defp info({:stream_timeout, _conn, _what, _id} = tag, state),
+    do: state |> fired(tag) |> step(tag) |> done()
+
+  # A handler of the other side's stream has decided.
+  defp info({:tether_stream_decided, conn, id, decision}, state),
+    do: done(step(state, {:stream_decided, conn, id, decision}))
+
   # The cast running is the oldest handed to the inbox and not handled.
   defp info({:cast_timeout, clock} = tag, state) do
     name =
@@ -1129,8 +1212,27 @@ defmodule Tether.Peer do
 
   # Someone the core asked to have watched (a watcher, or the caller of a
   # call or a sync), or a handler.
-  defp info({:DOWN, mref, :process, _pid, _reason}, state) do
+  defp info({:DOWN, mref, :process, _pid, reason}, state) do
     case state do
+      # A stream's owner: how it ended says what becomes of the stream.
+      %{monitors: %{^mref => {:stream_owner, conn, id} = tag}} ->
+        state = %{
+          state
+          | monitors: Map.delete(state.monitors, mref),
+            tags: Map.delete(state.tags, tag)
+        }
+
+        done(step(state, {:stream_owner_down, conn, id, reason}))
+
+      %{stream_tasks: %{^mref => {conn, id}}} ->
+        state = %{
+          state
+          | stream_tasks: Map.delete(state.stream_tasks, mref),
+            stream_pids: Map.delete(state.stream_pids, {conn, id})
+        }
+
+        done(step(state, {:stream_handler_down, conn, id}))
+
       %{monitors: %{^mref => tag}} ->
         state = %{
           state
@@ -1277,6 +1379,55 @@ defmodule Tether.Peer do
   catch
     kind, reason ->
       {{:fail, ref, :raised}, {:call, name, :raised, {kind, reason, __STACKTRACE__}}}
+  end
+
+  # A handler for a stream the other side opened, as the task runs it:
+  # the open is decoded and checked here, the handler decides, and what
+  # it decided is said to the peer before the stream is used. Accepted,
+  # the stream is run in this same process, which owns it.
+  defp decide(state, conn, id, open) do
+    handler = state.core.handler
+    peer = peer(state)
+    me = self()
+    stream = %Tether.Stream{peer: me, id: id, conn: conn}
+
+    fn ->
+      case decision(handler, open, peer) do
+        {:accept, fun} ->
+          send(me, {:tether_stream_decided, conn, id, {:accept, self()}})
+          fun.(stream)
+
+        {:refuse, reason} ->
+          send(me, {:tether_stream_decided, conn, id, {:refuse, Codec.encode(reason)}})
+      end
+    end
+  end
+
+  defp decision(handler, open, peer) do
+    case Codec.payload(open) do
+      {:ok, _name, open} ->
+        case Handler.run(handler, :handle_stream, open, peer) do
+          {:ok, {:accept, fun}} when is_function(fun, 1) ->
+            {:accept, fun}
+
+          {:ok, {:refuse, reason}} ->
+            case Codec.say(reason) do
+              {:ok, bytes} when byte_size(bytes) <= 1_024 -> {:refuse, reason}
+              _ -> {:refuse, :bad_reply}
+            end
+
+          {:ok, _other} ->
+            {:refuse, :bad_reply}
+
+          :not_understood ->
+            {:refuse, :not_understood}
+        end
+
+      {:error, _} ->
+        {:refuse, :not_understood}
+    end
+  catch
+    _kind, _reason -> {:refuse, :raised}
   end
 
   # A task under this peer's supervisor (the connector, the handshake),
