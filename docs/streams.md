@@ -288,8 +288,32 @@ with `what: :stream`, and a stream not opened at this side's own
 
 ## What it costs, measured
 
-`bench/streams.exs`, not run by CI: one machine, loopback TCP, a laptop
-with other work on it, so treat the numbers as rough. Each line is the
-median of three runs.
+`bench/streams.exs`, not run by CI: both ends in one BEAM on one laptop
+(10 schedulers), on loopback, with a load average near 120 from other
+work, so treat the numbers as rough. 256 MB from client to server; each
+rate is the median of three runs.
 
-(filled in by the benchmark run)
+| | TLS 1.3 | TCP |
+|---|---|---|
+| One stream | 790 MB/s | 1,925 MB/s |
+| Eight streams at once | 831 MB/s | 1,925 MB/s |
+| Calls of 512 KB, one at a time | 611 MB/s | 1,274 MB/s |
+| Casts of 512 KB, then a sync | 729 MB/s | 1,984 MB/s |
+
+A stream moves bytes as fast as casts do, and needs no piece to fit in a
+frame or a message to hold it whole. Calls wait a round trip each.
+
+The time a small call takes, while the 256 MB cross:
+
+| | TLS 1.3 | TCP |
+|---|---|---|
+| Alone | 0.08 ms (p99 0.17) | 0.08 ms (p99 0.16) |
+| Beside one stream | 1.22 ms (p99 1.73) | 0.52 ms (p99 0.72) |
+| Beside the same bytes as casts | 1.39 ms (p99 2.41) | 0.81 ms (p99 1.74) |
+
+A call waits behind at most a frame of each busy stream, 64 KB, where
+beside casts it waits behind whole 512 KB messages.
+
+Memory stays flat: `test/stream_large_test.exs` sends 256 MB each way,
+made as it goes and read as it comes, and the node's binaries grow by
+about 2 MB, a peer's heap by under 64 KB.
