@@ -76,6 +76,7 @@ other way round. Both examples are run by `test/stream_test.exs`.
 | `close(stream)` | this side sends no more; the other side reads to `:eof` |
 | `reset(stream, reason \\ :reset)` | both directions end now; the other side is told `{:reset, reason}` |
 | `controlling_process(stream, pid)` | hand it to another process |
+| `Tether.streams(peer)` | the streams open on a connection: bytes each way, window, credit, and how long a send has waited for credit |
 | `handle_stream(open, peer)` in `Tether.Handler` | `{:accept, fun}`, run with the stream in a process of its own, or `{:refuse, reason}` |
 
 ## The decisions

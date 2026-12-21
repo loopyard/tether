@@ -17,7 +17,8 @@ defmodule Tether.Telemetry do
       `:running_bytes`, `:syncs`, `:unacknowledged`,
       `:unacknowledged_bytes`, `:unhandled`, `:send_queue`, `:bytes_in`
       and `:bytes_out` (on this connection so far), `:quiet_ms`, `:up_ms`,
-      and `:rtt_ms` once a ping has been answered. Metadata: `:name`,
+      `:unanswered_pings`, and `:rtt_ms` and `:answered_ms` once a ping
+      has been answered. Metadata: `:name`,
       `:role`, `:id`, `:version`. A gauge per connection: chart the send
       queue or the round trip from it without polling.
     * `[:tether, :busy]`: something was turned away at a limit.
@@ -66,9 +67,11 @@ defmodule Tether.Telemetry do
       side with none.
     * `[:tether, :stream, :open]`: a stream was accepted
       (`Tether.Stream`). Measurements: `%{count: 1}`. Metadata: `:name`,
-      `:role`, `:id`, `:version`, `:open` (the name of what it was
-      opened with, as a message's), `:side` (`:opened` by this side, or
-      `:accepted` by it).
+      `:role`, `:id`, `:version`, `:stream` (the stream's id on its
+      connection, as `Tether.streams/1` gives it, which pairs this event
+      with its `:close`), `:open` (the name of what it was opened with,
+      as a message's), `:side` (`:opened` by this side, or `:accepted`
+      by it).
     * `[:tether, :stream, :close]`: a stream that was open is over.
       Measurements: `:duration` (native time units), `:bytes_in`,
       `:bytes_out` (of the stream's own bytes). Metadata as for
@@ -112,7 +115,9 @@ defmodule Tether.Telemetry do
     :bytes_out,
     :quiet_ms,
     :up_ms,
-    :rtt_ms
+    :rtt_ms,
+    :answered_ms,
+    :unanswered_pings
   ]
 
   # The event's `:duration`, for a connection that ended, is how long it
@@ -216,12 +221,12 @@ defmodule Tether.Telemetry do
 
   # A stream accepted, by this side's handler or the other side's.
   @doc false
-  @spec stream_open(map(), atom(), :opened | :accepted) :: :ok
-  def stream_open(state, open, side) do
+  @spec stream_open(map(), pos_integer(), atom(), :opened | :accepted) :: :ok
+  def stream_open(state, stream, open, side) do
     :telemetry.execute(
       [:tether, :stream, :open],
       %{count: 1},
-      meta(state, %{open: open, side: side})
+      meta(state, %{stream: stream, open: open, side: side})
     )
   end
 
@@ -230,6 +235,7 @@ defmodule Tether.Telemetry do
   @doc false
   @spec stream_close(
           map(),
+          pos_integer(),
           atom(),
           :opened | :accepted,
           integer(),
@@ -237,13 +243,13 @@ defmodule Tether.Telemetry do
           non_neg_integer(),
           atom()
         ) :: :ok
-  def stream_close(state, open, side, at, bytes_in, bytes_out, reason) do
+  def stream_close(state, stream, open, side, at, bytes_in, bytes_out, reason) do
     duration = System.monotonic_time() - System.convert_time_unit(at, :millisecond, :native)
 
     :telemetry.execute(
       [:tether, :stream, :close],
       %{duration: duration, bytes_in: bytes_in, bytes_out: bytes_out},
-      meta(state, %{open: open, side: side, reason: reason})
+      meta(state, %{stream: stream, open: open, side: side, reason: reason})
     )
   end
 

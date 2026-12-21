@@ -97,9 +97,9 @@ defmodule Tether.StreamsTest do
 
     test "a sender spends no more than its credit, nor than a frame" do
       s = %{Streams.stream(:opening, :x, 10, 0, 0) | credit: 5}
-      assert {"abc", "", %{credit: 2}} = Streams.spend(s, "abc", 100)
-      assert {"abcde", "fg", %{credit: 0}} = Streams.spend(s, "abcdefg", 100)
-      assert {"ab", "cdefg", %{credit: 3}} = Streams.spend(s, "abcdefg", 2)
+      assert {"abc", "", %{credit: 2}} = Streams.spend(s, "abc", 100, 0)
+      assert {"abcde", "fg", %{credit: 0}} = Streams.spend(s, "abcdefg", 100, 0)
+      assert {"ab", "cdefg", %{credit: 3}} = Streams.spend(s, "abcdefg", 2, 0)
     end
 
     test "credit is 1 to the largest, and never makes more than it" do
@@ -121,7 +121,7 @@ defmodule Tether.StreamsTest do
 
         Enum.reduce(steps, {sender, receiver}, fn
           {:send, n}, {sender, receiver} ->
-            {now, _rest, sender} = Streams.spend(sender, :binary.copy("x", n), 16)
+            {now, _rest, sender} = Streams.spend(sender, :binary.copy("x", n), 16, 0)
 
             if now == "",
               do: {sender, receiver},
