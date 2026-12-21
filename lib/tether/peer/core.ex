@@ -45,7 +45,7 @@ defmodule Tether.Peer.Core do
   #   * `:overtaken`: the same, said by the listener before this one's
   #     `:here` came.
   #   * `{:link_down, reason}`: the link closed or failed.
-  #   * `{:send_failed, reason}`, `:outbox_over`, `{:written, bytes}`,
+  #   * `{:send_failed, reason}`, `:outbox_over`, `{:written, bytes, now}`,
   #     `{:writer_exit, reason}`: from and about the writer.
   #   * `:replaced`, `{:replaced_proof, frame}`, `{:replaced_verified,
   #     boolean}`: another connection took this one's identity (the proof
@@ -138,6 +138,10 @@ defmodule Tether.Peer.Core do
   @stream_frame 65_536
   # The most bytes a reason (a refusal's, a reset's) may be.
   @max_reason 1_024
+  # The most of what a stream was opened with, as bytes, that is kept
+  # while it is open, for `Tether.streams/1`: at most `max_streams` of
+  # them on a connection. A bigger one is known by its name alone.
+  @kept_open 1_024
 
   @doc "How long a message may be and still go in one frame."
   @spec part() :: pos_integer()
@@ -307,14 +311,17 @@ defmodule Tether.Peer.Core do
       attempt: 0,
       # What `info/2` says of the life of this peer: why its last
       # connection ended and its last dial failed, the bytes of frames
-      # read and handed to the writer on this connection, and when the
-      # last ping went (until its pong) and how long the last one took.
+      # read and handed to the writer on this connection, when the last
+      # ping went (until its pong) and how long the last one took, how
+      # many pings have gone with no pong yet, and when the last pong came.
       last_down: nil,
       dial_error: nil,
       bytes_in: 0,
       bytes_out: 0,
       pinged_at: nil,
       rtt: nil,
+      unanswered: 0,
+      answered_at: nil,
       rand: config.rand,
       out: []
     }
@@ -391,11 +398,23 @@ defmodule Tether.Peer.Core do
       quiet_ms: now - core.last_heard,
       up_ms: if(core.up_at, do: now - core.up_at),
       rtt_ms: core.rtt,
+      answered_ms: if(core.answered_at, do: now - core.answered_at),
+      unanswered_pings: core.unanswered,
       connections: core.conn,
       failed_dials: core.attempt,
       last_down: core.last_down,
       dial_error: core.dial_error
     }
+  end
+
+  @doc """
+  What `Tether.streams/1` says: each open stream, by id, with what it
+  was opened with as its bytes.
+  """
+  @spec streams(t(), integer()) :: [map()]
+  def streams(core, now) do
+    for {id, %{phase: :open} = stream} <- Streams.all(core.streams),
+        do: Streams.describe(id, stream, now)
   end
 
   @doc """
@@ -582,10 +601,10 @@ defmodule Tether.Peer.Core do
 
   # The writer has got `bytes` more out.
   # Streams waiting for the writer go on.
-  defp on({:written, bytes}, %{writer: true, outbox: outbox} = core) when outbox != nil,
-    do: pump(%{core | outbox: Outbox.written(outbox, bytes)})
+  defp on({:written, bytes, now}, %{writer: true, outbox: outbox} = core) when outbox != nil,
+    do: pump(%{core | outbox: Outbox.written(outbox, bytes)}, now)
 
-  defp on({:written, _bytes}, core), do: core
+  defp on({:written, _bytes, _now}, core), do: core
 
   # What this side must send (answers, acknowledgements, heartbeats) has
   # piled up past twice `max_send_queue:`: the other side asks and does
@@ -824,6 +843,7 @@ defmodule Tether.Peer.Core do
           stream = %{
             Streams.stream(:opening, Codec.named(bytes), window, 0, now)
             | opener: {from, timed?},
+              opened_with: kept(bytes),
               owner: caller
           }
 
@@ -855,12 +875,23 @@ defmodule Tether.Peer.Core do
         timed? = by != :infinity
 
         cond do
-          stream.reset != nil -> reply(core, from, {:error, {:reset, {:said, stream.reset}}})
-          stream.out != :open -> reply(core, from, {:error, :closed})
-          stream.sender != nil -> reply(core, from, {:error, :busy})
-          bytes == "" -> reply(core, from, :ok)
-          timed? and by <= now -> reply(core, from, {:error, :timeout})
-          true -> core |> wait_to_send(id, stream, from, bytes, timed? && by - now) |> pump()
+          stream.reset != nil ->
+            reply(core, from, {:error, {:reset, {:said, stream.reset}}})
+
+          stream.out != :open ->
+            reply(core, from, {:error, :closed})
+
+          stream.sender != nil ->
+            reply(core, from, {:error, :busy})
+
+          bytes == "" ->
+            reply(core, from, :ok)
+
+          timed? and by <= now ->
+            reply(core, from, {:error, :timeout})
+
+          true ->
+            core |> wait_to_send(id, stream, from, bytes, timed? && by - now, now) |> pump(now)
         end
 
       {:error, why} ->
@@ -993,7 +1024,9 @@ defmodule Tether.Peer.Core do
         down(core, :silent)
 
       true ->
-        core = %{beat(core, :ping) | pinged_at: now} |> stats(now)
+        core =
+          %{beat(core, :ping) | pinged_at: now, unanswered: core.unanswered + 1} |> stats(now)
+
         # Up for a whole heartbeat: the backoff starts again from the
         # bottom (Tether.Backoff.reset?/3). Counted from when it came
         # up, not from this timer, which runs from when the peer started.
@@ -1262,7 +1295,7 @@ defmodule Tether.Peer.Core do
         |> put_stream(id, %{stream | phase: :open, owner: pid})
         |> emit({:monitor, owner(core, id), pid})
         |> send_frame({:accept, id, stream.window})
-        |> telemetry(:stream_open, [stream.open, :accepted])
+        |> telemetry(:stream_open, [id, stream.open, :accepted])
 
       {{:refuse, reason}, {:open, %{phase: :deciding}}} when is_binary(reason) ->
         refuse_stream(core, id, reason, Codec.named(reason))
@@ -1560,8 +1593,10 @@ defmodule Tether.Peer.Core do
         {:ok, refuse_stream(core, id, Codec.encode(:not_understood), :no_handler)}
 
       {:ok, streams} ->
-        stream =
+        stream = %{
           Streams.stream(:deciding, Codec.named(open), streams.window, window, core.last_heard)
+          | opened_with: kept(open)
+        }
 
         {:ok,
          %{core | streams: Streams.put(streams, id, stream)}
@@ -1586,7 +1621,7 @@ defmodule Tether.Peer.Core do
            core
            |> put_stream(id, %{stream | phase: :open, credit: window, opener: nil})
            |> reply(from, {:stream, id, core.conn})
-           |> telemetry(:stream_open, [stream.open, :opened])}
+           |> telemetry(:stream_open, [id, stream.open, :opened])}
         end
 
       _ ->
@@ -1652,7 +1687,7 @@ defmodule Tether.Peer.Core do
 
       {:open, %{phase: :open} = stream} ->
         case Streams.credited(stream, n) do
-          {:ok, stream} -> {:ok, core |> put_stream(id, stream) |> pump()}
+          {:ok, stream} -> {:ok, core |> put_stream(id, stream) |> pump(core.last_heard)}
           {:error, reason} -> {:close, reason, core}
         end
 
@@ -1877,40 +1912,46 @@ defmodule Tether.Peer.Core do
 
   defp put_stream(core, id, stream), do: %{core | streams: Streams.put(core.streams, id, stream)}
 
+  defp kept(open) when byte_size(open) <= @kept_open, do: open
+  defp kept(_open), do: nil
+
   # The tags of a stream's owner's monitor and of its timers, which name
   # the connection: ids start again on the next.
   defp owner(core, id), do: {:stream_owner, core.conn, id}
   defp stream_timer(core, what, id), do: {:stream_timeout, core.conn, what, id}
 
-  # `left`: how long it waits, or false for as long as it takes.
-  defp wait_to_send(core, id, stream, from, bytes, left) do
+  # `left`: how long it waits, or false for as long as it takes. From
+  # `now` it waits for credit, if it has none.
+  defp wait_to_send(core, id, stream, from, bytes, left, now) do
     core =
       if left, do: emit(core, {:start_timer, stream_timer(core, :send, id), left}), else: core
 
-    put_stream(core, id, %{stream | sender: {from, bytes, left != false}})
+    stream = Streams.starved(%{stream | sender: {from, bytes, left != false}, starved: nil}, now)
+    put_stream(core, id, stream)
   end
 
   # Every sender waiting, a frame each in turn, while it has credit and
   # the writer holds less than half of `max_send_queue_bytes:` (the other
   # half is for calls and casts). The writer saying it wrote more, and
-  # credit from the other side, start it again.
-  defp pump(core) do
+  # credit from the other side, start it again. `at` is when, for a
+  # sender left with no credit.
+  defp pump(core, at) do
     waiting =
       for {id, %{sender: {_, _, _}, credit: credit}} <- Streams.all(core.streams),
           credit > 0,
           do: id
 
-    pump(core, waiting, false)
+    pump(core, waiting, false, at)
   end
 
-  defp pump(core, [], false), do: core
-  defp pump(core, [], true), do: pump(core)
+  defp pump(core, [], false, _at), do: core
+  defp pump(core, [], true, at), do: pump(core, at)
 
-  defp pump(core, [id | rest], _moved) do
+  defp pump(core, [id | rest], _moved, at) do
     if room_for_streams?(core) do
       stream = get_stream(core, id)
       {from, bytes, timed?} = stream.sender
-      {now, more, stream} = Streams.spend(stream, bytes, chunk(core))
+      {now, more, stream} = Streams.spend(stream, bytes, chunk(core), at)
       head = bytes_head(id, byte_size(now))
       core = push_lane(core, id, [head, now], byte_size(head) + byte_size(now))
 
@@ -1918,9 +1959,12 @@ defmodule Tether.Peer.Core do
         core =
           if timed?, do: emit(core, {:cancel_timer, stream_timer(core, :send, id)}), else: core
 
-        core |> put_stream(id, %{stream | sender: nil}) |> reply(from, :ok) |> pump(rest, true)
+        core
+        |> put_stream(id, %{stream | sender: nil})
+        |> reply(from, :ok)
+        |> pump(rest, true, at)
       else
-        core |> put_stream(id, %{stream | sender: {from, more, timed?}}) |> pump(rest, true)
+        core |> put_stream(id, %{stream | sender: {from, more, timed?}}) |> pump(rest, true, at)
       end
     else
       core
@@ -2073,6 +2117,7 @@ defmodule Tether.Peer.Core do
       if reason != nil and stream.phase == :open,
         do:
           telemetry(core, :stream_close, [
+            id,
             stream.open,
             stream.side,
             stream.at,
@@ -2196,7 +2241,9 @@ defmodule Tether.Peer.Core do
         bytes_in: 0,
         bytes_out: 0,
         pinged_at: nil,
-        rtt: nil
+        rtt: nil,
+        unanswered: 0,
+        answered_at: nil
     }
     |> here()
     |> tell(:up)
@@ -2317,6 +2364,7 @@ defmodule Tether.Peer.Core do
         running: Running.new(core.running.limit),
         running_bytes: 0,
         pinged_at: nil,
+        unanswered: 0,
         cast_clock: nil,
         writer: writer,
         outbox: if(writer, do: core.outbox),
@@ -2634,9 +2682,18 @@ defmodule Tether.Peer.Core do
   # A pong: the other side has answered the last ping. Pongs answer pings
   # one for one, and a ping goes only every heartbeat, so this one is the
   # answer to it; how long it took is the round trip, the time queued
-  # behind other frames, each way, included.
-  defp ponged(%{pinged_at: nil} = core), do: core
-  defp ponged(core), do: %{core | rtt: core.last_heard - core.pinged_at, pinged_at: nil}
+  # behind other frames, each way, included. A pong answers the oldest
+  # ping not yet answered; one for no ping is nothing.
+  defp ponged(%{unanswered: 0} = core), do: core
+
+  defp ponged(core) do
+    core = %{core | unanswered: core.unanswered - 1, answered_at: core.last_heard}
+
+    case core.pinged_at do
+      nil -> core
+      at -> %{core | rtt: core.last_heard - at, pinged_at: nil}
+    end
+  end
 
   # On each heartbeat of a connection that is up: what it holds now.
   defp stats(core, now), do: telemetry(core, :stats, [info(core, now)])

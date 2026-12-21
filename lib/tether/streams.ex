@@ -172,6 +172,9 @@ defmodule Tether.Streams do
       phase: phase,
       side: if(phase == :opening, do: :opened, else: :accepted),
       open: open,
+      # What it was opened with, as its bytes, if they are kept (set by
+      # whoever made it; nil if not).
+      opened_with: nil,
       at: now,
       owner: nil,
       # Who waits for the other side's answer (:opening).
@@ -189,6 +192,9 @@ defmodule Tether.Streams do
       out: :open,
       reader: nil,
       sender: nil,
+      # Since when the sender has waited for credit (nil: it has some,
+      # or no sender waits).
+      starved: nil,
       bytes_in: 0,
       bytes_out: 0
     }
@@ -241,19 +247,52 @@ defmodule Tether.Streams do
   def credited(stream, n) when is_integer(n) and n >= 1 and n <= @max_window do
     if stream.credit + n > @max_window,
       do: {:error, :not_an_envelope},
-      else: {:ok, %{stream | credit: stream.credit + n}}
+      else: {:ok, %{stream | credit: stream.credit + n, starved: nil}}
   end
 
   def credited(_stream, _n), do: {:error, :not_an_envelope}
 
   @doc """
   What of `bytes` may go now, at most `most`: `{now, rest, stream}`, the
-  credit `now` uses taken.
+  credit `now` uses taken. A sender with `rest` to send and no credit
+  left waits for credit from `at` (`starved/2`).
   """
-  @spec spend(stream(), binary(), non_neg_integer()) :: {binary(), binary(), stream()}
-  def spend(stream, bytes, most) do
+  @spec spend(stream(), binary(), non_neg_integer(), integer()) ::
+          {binary(), binary(), stream()}
+  def spend(stream, bytes, most, at) do
     n = min(min(byte_size(bytes), stream.credit), most)
     <<now::binary-size(^n), rest::binary>> = bytes
-    {now, rest, %{stream | credit: stream.credit - n, bytes_out: stream.bytes_out + n}}
+    stream = %{stream | credit: stream.credit - n, bytes_out: stream.bytes_out + n}
+    {now, rest, if(rest == "", do: %{stream | starved: nil}, else: starved(stream, at))}
+  end
+
+  @doc """
+  A sender waits on `stream` from `at`: for credit, if it has none (and
+  from when it first had none, if it was waiting already).
+  """
+  @spec starved(stream(), integer()) :: stream()
+  def starved(%{credit: 0, starved: nil} = stream, at), do: %{stream | starved: at}
+  def starved(%{credit: 0} = stream, _at), do: stream
+  def starved(stream, _at), do: %{stream | starved: nil}
+
+  @doc """
+  What `Tether.streams/1` says of the open stream `id` at `now`.
+  """
+  @spec describe(id(), stream(), integer()) :: map()
+  def describe(id, stream, now) do
+    %{
+      id: id,
+      name: stream.open,
+      open: stream.opened_with,
+      side: stream.side,
+      open_ms: now - stream.at,
+      bytes_in: stream.bytes_in,
+      bytes_out: stream.bytes_out,
+      window: stream.window,
+      room: stream.room,
+      unread: stream.unread_bytes,
+      credit: stream.credit,
+      credit_wait_ms: if(stream.sender != nil and stream.starved != nil, do: now - stream.starved)
+    }
   end
 end

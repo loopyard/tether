@@ -384,6 +384,40 @@ defmodule Tether.Transport do
   defp ip({:ok, {ip, _port}}) when is_tuple(ip), do: ip
   defp ip(_), do: nil
 
+  @doc false
+  # Where the other end of a connection is, `{ip, port}`, for TCP and
+  # TLS; nil for a link with no address, or one that closed before it
+  # could be read.
+  @spec far(t()) :: {:inet.ip_address(), :inet.port_number()} | nil
+  def far(%__MODULE__{kind: :tcp, socket: s}), do: ip_port(:inet.peername(s))
+  def far(%__MODULE__{kind: :tls, socket: s}), do: ip_port(:ssl.peername(s))
+  def far(%__MODULE__{}), do: nil
+
+  defp ip_port({:ok, {ip, port}}) when is_tuple(ip) and is_integer(port), do: {ip, port}
+  defp ip_port(_), do: nil
+
+  @doc false
+  # A TLS connection's session: its protocol version and its cipher suite
+  # by its standard name. nil for any other link, or one that closed
+  # before it could be read.
+  @spec session(t()) :: %{version: atom(), cipher: String.t()} | nil
+  def session(%__MODULE__{kind: :tls, socket: s}) do
+    case :ssl.connection_information(s, [:protocol, :selected_cipher_suite]) do
+      {:ok, [_ | _] = info} ->
+        with {:ok, version} <- Keyword.fetch(info, :protocol),
+             {:ok, suite} <- Keyword.fetch(info, :selected_cipher_suite) do
+          %{version: version, cipher: List.to_string(:ssl.suite_to_str(suite))}
+        else
+          :error -> nil
+        end
+
+      _ ->
+        nil
+    end
+  end
+
+  def session(%__MODULE__{}), do: nil
+
   defp exports?(mod, fun, arity),
     do: Code.ensure_loaded?(mod) and function_exported?(mod, fun, arity)
 

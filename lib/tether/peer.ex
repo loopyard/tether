@@ -286,6 +286,11 @@ defmodule Tether.Peer do
       # the listener has answered it.
       registering: nil,
       transport: nil,
+      # What `info/1` says of the link it has now: where the other end
+      # is, and a TLS session's version and cipher, read once as it
+      # comes (Tether.Transport.far/1, session/1).
+      far: nil,
+      session: nil,
       # A client's dial, and a server's handshake, each in a process of
       # its own.
       connector: nil,
@@ -614,7 +619,7 @@ defmodule Tether.Peer do
 
   defp effect(:close, state) do
     if state.transport, do: Transport.close(state.transport)
-    %{state | transport: nil, frames: nil}
+    %{state | transport: nil, frames: nil, far: nil, session: nil}
   end
 
   # Forgotten before it is stopped: its :DOWN is then no one's.
@@ -936,9 +941,16 @@ defmodule Tether.Peer do
   def handle_call({:watch, pid}, from, state), do: done(step(state, {:watch, from, pid}))
 
   def handle_call(:info, _from, state) do
-    info = Map.put(Core.info(state.core, now()), :link, state.opts.transport)
+    info =
+      state.core
+      |> Core.info(now())
+      |> Map.merge(%{link: state.opts.transport, address: state.far, tls: state.session})
+
     {:reply, info, state}
   end
+
+  def handle_call(:streams, _from, state),
+    do: {:reply, {:streams, Core.streams(state.core, now())}, state}
 
   # A call, a cast or a sync: the core answers it (`{:reply, from, _}`),
   # now or when its answer comes.
@@ -1081,6 +1093,8 @@ defmodule Tether.Peer do
       state
       | connector: nil,
         transport: t,
+        far: Transport.far(t),
+        session: Transport.session(t),
         transcript: done.transcript,
         secret: done.secret
     }
@@ -1110,6 +1124,8 @@ defmodule Tether.Peer do
         state = %{
           state
           | transport: t,
+            far: Transport.far(t),
+            session: Transport.session(t),
             transcript: done.transcript,
             secret: done.secret,
             arrival: done.instance
@@ -1182,7 +1198,7 @@ defmodule Tether.Peer do
   defp info({:tether_send_failed, _t, _reason}, state), do: {:noreply, state}
 
   defp info({:written, writer, bytes}, %{writer: writer} = state),
-    do: done(step(state, {:written, bytes}))
+    do: done(step(state, {:written, bytes, now()}))
 
   defp info({:written, _writer, _bytes}, state), do: {:noreply, state}
   defp info({:flushed, _writer, _ref}, state), do: {:noreply, state}

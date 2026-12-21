@@ -141,6 +141,11 @@ defmodule Tether do
       there), `:up`, `:lingering` (a server replaced, until its client
       has read so), `:replaced`, `:stopping`, `:draining`, `:stopped`.
     * `role`, `link`, `id`, `protocol`, `version`, `hello`: who and what.
+      `address`: where the other side is, `{ip, port}`, over `:tcp` and
+      `:tls`; nil over `:local` and `:memory`, and while not connected.
+      `tls`: over `:tls`, the session's protocol version and cipher suite,
+      as `%{version: :"tlsv1.3", cipher: "TLS_AES_256_GCM_SHA384"}`; nil
+      over any other link.
       `revision`: the revision of Tether's wire the two sides speak, as
       their handshake picked it (nil while not connected). During a
       rollout it says which peers are still on an older one.
@@ -159,7 +164,12 @@ defmodule Tether do
     * `quiet_ms`: since the other side was last heard. `up_ms`: since the
       connection came up. `rtt_ms`: how long the last ping took to be
       answered, the time queued behind other frames each way included;
-      nil until one has.
+      nil until one has. `answered_ms`: since a ping was last answered
+      (nil until one has): the last round trip that finished, where
+      `quiet_ms` counts any frame. `unanswered_pings`: pings sent on this
+      connection and not yet answered. A ping goes every `heartbeat_ms:`;
+      one or two unanswered is a busy or slow link, more is a far end
+      that has stopped answering.
     * Over the life of the peer: `connections`, how many it has had (a
       client's reconnects are one less); `failed_dials`, a client's dials
       that failed since it was last up; `last_down`, why the last
@@ -176,6 +186,8 @@ defmodule Tether do
           version: pos_integer() | nil,
           revision: pos_integer() | nil,
           hello: map() | nil,
+          address: {:inet.ip_address(), :inet.port_number()} | nil,
+          tls: %{version: atom(), cipher: String.t()} | nil,
           pending: non_neg_integer(),
           running: non_neg_integer(),
           running_bytes: non_neg_integer(),
@@ -190,10 +202,48 @@ defmodule Tether do
           quiet_ms: integer(),
           up_ms: non_neg_integer() | nil,
           rtt_ms: non_neg_integer() | nil,
+          answered_ms: non_neg_integer() | nil,
+          unanswered_pings: non_neg_integer(),
           connections: non_neg_integer(),
           failed_dials: non_neg_integer(),
           last_down: term(),
           dial_error: term()
+        }
+  @typedoc """
+  What `streams/1` gives of each stream open on a connection
+  (`Tether.Stream`).
+
+    * `id`: the stream's id on its connection, as `[:tether, :stream,
+      :open | :close]` events say it (`:stream`). `open`: what it was
+      opened with, as given to `Tether.Stream.open/3`; whatever it holds
+      is returned as given. One of more than 1 KB (as the bytes it goes
+      as) is not kept, and is nil here. `name`: the name of what it was
+      opened with, as telemetry's `:open` says it. `side`: `:opened` by
+      this side, or `:accepted` by it. `open_ms`: since it was opened.
+    * `bytes_in` and `bytes_out`: the stream's own bytes, received and
+      sent. The other side's `bytes_out` is this side's `bytes_in` once
+      all it sent has come.
+    * Coming in: `window`, the most of it this side holds unread;
+      `unread`, what it holds now; `room`, what the other side may send
+      before it is told it may send more.
+    * Going out: `credit`, what this side may send before the other side
+      says it may send more. `credit_wait_ms`: how long a `send/3`
+      waiting on the stream has had no credit, waiting for the other side
+      to read (nil when none waits, or the one that waits has credit).
+  """
+  @type stream_info :: %{
+          id: pos_integer(),
+          open: term(),
+          name: atom(),
+          side: :opened | :accepted,
+          open_ms: non_neg_integer(),
+          bytes_in: non_neg_integer(),
+          bytes_out: non_neg_integer(),
+          window: pos_integer(),
+          unread: non_neg_integer(),
+          room: non_neg_integer(),
+          credit: non_neg_integer(),
+          credit_wait_ms: non_neg_integer() | nil
         }
   @typedoc "What `listener_info/1` gives of a running listener."
   @type listener_info :: %{
@@ -486,8 +536,10 @@ defmodule Tether do
   highest both listed; nil while not connected), their hello, `link:`,
   what carries it (`:memory`, `:local`, `:tcp`, `:tls`), and what the
   connection holds: calls waiting and running, casts not acknowledged
-  and their window, the send queue, bytes in and out, when the other
-  side was last heard, the last round trip, and how many times it has
+  and their window, the send queue, bytes in and out, where the other
+  side is and, over TLS, the session's version and cipher, when the
+  other side was last heard, the last round trip, when a ping was last
+  answered and how many wait for an answer, and how many times it has
   connected and why it last went down. See `t:info/0` for each.
 
   It is read from what the peer holds already, so it is cheap enough to
@@ -507,6 +559,48 @@ defmodule Tether do
       info -> {:ok, info}
     end
   end
+
+  @doc """
+  The streams open on a peer's connection: `{:ok, streams}`, by id,
+  each as `t:stream_info/0` says: its id, what it was opened
+  with and by which side, since when, its bytes each way, and how much
+  each side may still send. A stream that waits on the other side's
+  handler to accept it is not among them yet; a peer that is not
+  connected has none.
+
+      {:ok, streams} = Tether.streams(peer)
+
+      for %{id: id, open: open, credit_wait_ms: wait} <- streams,
+          is_integer(wait) and wait > 1_000 do
+        Logger.warning("stream \#{id} (\#{inspect(open)}) waits on the other side to read")
+      end
+
+  Like `info/1` it is read from what the peer holds already. `open` is
+  returned as it was given, so it says to whoever calls this whatever
+  the opener put in it. A peer that is not running is `{:error,
+  :disconnected}`; one too busy to answer within 5 seconds is
+  `{:error, :timeout}`.
+
+      iex> Tether.streams(:nobody)
+      {:error, :disconnected}
+  """
+  @spec streams(peer()) :: {:ok, [stream_info()]} | {:error, :disconnected | :timeout}
+  def streams(peer) do
+    case request(peer, :streams) do
+      # What each was opened with comes as its bytes, decoded here.
+      {:streams, streams} ->
+        {:ok, Enum.map(streams, &%{&1 | open: opened_with(&1.open)})}
+
+      {:error, :interrupted} ->
+        {:error, :disconnected}
+
+      {:error, reason} ->
+        {:error, reason}
+    end
+  end
+
+  defp opened_with(nil), do: nil
+  defp opened_with(bytes), do: Tether.Stream.reason(bytes)
 
   @doc """
   Every connection a listener has, and what each knows of itself:

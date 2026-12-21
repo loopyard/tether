@@ -1162,6 +1162,44 @@ defmodule Tether.PeerCoreTest do
       assert {_, [{:start_timer, :heartbeat, 100}]} = Core.handle(core, {:heartbeat, 100})
     end
 
+    test "pings not answered are counted, and the last answer is when the last round trip ended" do
+      core = up(:client)
+      assert %{unanswered_pings: 0, answered_ms: nil} = Core.info(core, 0)
+
+      # Three pings go, and nothing comes back.
+      {core, _} = Core.handle(core, {:heartbeat, 100})
+      {core, _} = Core.handle(core, {:heartbeat, 200})
+      {core, effects} = Core.handle(core, {:heartbeat, 300})
+
+      assert [{:telemetry, :stats, _, [%{unanswered_pings: 3}]}] =
+               for({:telemetry, :stats, _, _} = e <- effects, do: e)
+
+      assert %{unanswered_pings: 3, answered_ms: nil} = Core.info(core, 300)
+
+      # Other frames are heard, but they answer no ping.
+      {core, _} = Core.handle(core, data({:ping, 0, 0}, 320))
+      assert %{unanswered_pings: 3, answered_ms: nil, quiet_ms: 0} = Core.info(core, 320)
+
+      # Each pong answers one, the oldest.
+      {core, _} = Core.handle(core, data({:pong, 0, 0}, 350))
+      assert %{unanswered_pings: 2, answered_ms: 50} = Core.info(core, 400)
+      {core, _} = Core.handle(core, data({:pong, 0, 0}, 360))
+      {core, _} = Core.handle(core, data({:pong, 0, 0}, 370))
+      assert %{unanswered_pings: 0, answered_ms: 10} = Core.info(core, 380)
+
+      # A pong for no ping is nothing.
+      {core, _} = Core.handle(core, data({:pong, 0, 0}, 390))
+      assert %{unanswered_pings: 0, answered_ms: 20} = Core.info(core, 390)
+
+      # A connection that ends takes its pings with it; the next starts
+      # with none answered.
+      {core, _} = Core.handle(core, {:heartbeat, 400})
+      {core, _} = Core.handle(core, {:link_down, :closed})
+      assert %{unanswered_pings: 0} = Core.info(core, 400)
+      {core, _} = go(core, [:connect, {:connected, @done}, {:armed, 500}])
+      assert %{unanswered_pings: 0, answered_ms: nil} = Core.info(core, 500)
+    end
+
     test "a ping is answered, and a count that does not match is a gap" do
       {core, effects} = Core.handle(up(:server), data({:ping, 0, 0}))
       assert [{:send, {:pong, 0, 0}, _}, {:read_next, false}] = effects
@@ -1290,7 +1328,7 @@ defmodule Tether.PeerCoreTest do
       # What comes late from the connection that ended finds nothing.
       assert {^core, []} = Core.handle(core, {:call_timeout, 0})
       assert {^core, []} = Core.handle(core, data({:reply, 0, {:granted, 1}}))
-      assert {^core, []} = Core.handle(core, {:written, 10})
+      assert {^core, []} = Core.handle(core, {:written, 10, 0})
       assert {^core, []} = Core.handle(core, {:link_down, :closed})
     end
 
@@ -1348,7 +1386,7 @@ defmodule Tether.PeerCoreTest do
       {core, effects} = Core.handle(up(:server, max_send_queue: 5), data({:ping, 0, 0}))
       assert [{:send, {:pong, 0, 0}, _}, :outbox_over, {:read_next, false}] = effects
       assert core.status == :up
-      {core, _} = Core.handle(core, {:written, 5})
+      {core, _} = Core.handle(core, {:written, 5, 0})
       assert Core.info(core, 0).send_queue > 0
       assert {%{status: :down}, [{:log, :warning, _} | _]} = Core.handle(core, :outbox_over)
     end
@@ -1755,7 +1793,7 @@ defmodule Tether.PeerCoreTest do
              } = Core.info(core, 40)
 
       assert queue > 0
-      {core, _} = Core.handle(core, {:written, queue})
+      {core, _} = Core.handle(core, {:written, queue, 40})
       assert Core.info(core, 40).send_queue == 0
       assert sent([]) == []
     end

@@ -273,7 +273,7 @@ defmodule Tether.PeerCorePropertyTest do
         {:plain, {:writer_exit, :boom}}
 
       peer.writer and core.outbox != nil and Outbox.pending(core.outbox) > 0 ->
-        {:plain, {:written, 1 + rem(b, Outbox.pending(core.outbox))}}
+        {:plain, {:written, 1 + rem(b, Outbox.pending(core.outbox)), peer.now}}
 
       true ->
         nil

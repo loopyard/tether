@@ -58,6 +58,9 @@ defmodule Tether.StreamTest.Handler do
      end}
   end
 
+  # The same, opened with something of the test's own beside it.
+  def handle_stream({:hold, _what}, peer), do: handle_stream(:hold, peer)
+
   # docs/streams.md's far end: connects to `port` on this machine, and
   # forwards the stream to it and back.
   def handle_stream({:tcp, port}, _peer) when port in 1..65_535 do
@@ -648,6 +651,153 @@ defmodule Tether.StreamTest do
     {listener, c, Listening.peers(listener) |> hd() |> elem(1)}
   end
 
+  describe "Tether.streams/1" do
+    test "lists each open stream on both sides, by id, until it is over" do
+      {_l, c, server} = pair()
+      assert {:ok, []} = Tether.streams(c)
+
+      {:ok, echo} = Stream.open(c, :echo)
+      {:ok, held} = Stream.open(c, :hold)
+      assert_receive {:holding, handler, _theirs}, 5_000
+
+      assert {:ok, [first, second]} = Tether.streams(c)
+      assert %{id: id, open: :echo, side: :opened, bytes_in: 0, bytes_out: 0} = first
+      assert id == echo.id
+      assert %{open: :hold, side: :opened, credit_wait_ms: nil} = second
+      assert second.id == held.id
+      assert is_integer(first.open_ms) and first.open_ms >= 0
+
+      # The server sees the same streams, by the same ids, accepted.
+      assert eventually(fn -> match?({:ok, [_, _]}, Tether.streams(server)) end)
+      {:ok, theirs} = Tether.streams(server)
+
+      assert Enum.map(theirs, &{&1.id, &1.open, &1.side}) == [
+               {echo.id, :echo, :accepted},
+               {held.id, :hold, :accepted}
+             ]
+
+      # Over on both sides once it has ended both ways.
+      :ok = Stream.close(echo)
+      assert {:eof, ""} = read_all(echo)
+      assert eventually(fn -> ids(c) == [held.id] and ids(server) == [held.id] end)
+
+      # Its handler returns: its direction ends, and with this one still
+      # open, the stream is reset (which may come before this side's
+      # close does).
+      send(handler, :return)
+      assert :eof = Stream.recv(held)
+      assert Stream.close(held) in [:ok, {:error, {:reset, :closed}}]
+      assert eventually(fn -> ids(c) == [] and ids(server) == [] end)
+    end
+
+    test "gives what a stream was opened with as it was given, up to 1 KB of it" do
+      {_l, c, server} = pair()
+      what = {:hold, %{"for" => "the test", "at" => [1, 2.5, {:ok, "x"}]}}
+      {:ok, _} = Stream.open(c, what)
+      assert_receive {:holding, _, _}, 5_000
+
+      assert {:ok, [%{open: ^what, name: :hold}]} = Tether.streams(c)
+
+      assert eventually(fn ->
+               match?({:ok, [%{open: ^what, name: :hold}]}, Tether.streams(server))
+             end)
+
+      # More than that is not kept, on either side: only its name is.
+      big = {:hold, :binary.copy("x", 2_000)}
+      {:ok, _} = Stream.open(c, big)
+      assert_receive {:holding, _, _}, 5_000
+      assert {:ok, [_, %{open: nil, name: :hold}]} = Tether.streams(c)
+
+      assert eventually(fn ->
+               match?({:ok, [_, %{open: nil, name: :hold}]}, Tether.streams(server))
+             end)
+    end
+
+    test "counts the bytes each way, the same on both sides" do
+      {_l, c, server} = pair()
+      {:ok, stream} = Stream.open(c, :echo)
+      bytes = :crypto.strong_rand_bytes(300_000)
+      :ok = Stream.send(stream, bytes)
+
+      # Every byte sent is a byte the other side took, and echoed back.
+      assert eventually(fn ->
+               match?({:ok, [%{bytes_out: 300_000, bytes_in: 300_000}]}, Tether.streams(c))
+             end)
+
+      assert {:ok, [%{bytes_in: 300_000, bytes_out: 300_000}]} = Tether.streams(server)
+      assert {:ok, ^bytes} = read_exactly(stream, 300_000)
+      assert {:ok, [%{unread: 0}]} = Tether.streams(c)
+    end
+
+    test "a send held up on credit shows how long it has waited, until credit comes" do
+      window = 65_536
+      {_l, c, server} = pair(stream_window_bytes: window)
+      {:ok, stream} = Stream.open(c, :hold)
+      assert_receive {:holding, handler, _theirs}, 5_000
+
+      assert {:ok, [%{credit: ^window, room: ^window, window: ^window, credit_wait_ms: nil}]} =
+               Tether.streams(c)
+
+      bytes = :crypto.strong_rand_bytes(4 * window)
+      writer = Task.async(fn -> Stream.send(stream, bytes, :infinity) end)
+
+      # A window has gone, unread, and the sender has no credit left.
+      assert eventually(fn -> wait(c) != nil end)
+      assert {:ok, [%{credit: 0, bytes_out: ^window}]} = Tether.streams(c)
+      waited = wait(c)
+      assert eventually(fn -> wait(c) > waited end)
+
+      # The other side holds the window unread, and has no room left.
+      assert eventually(fn ->
+               match?(
+                 {:ok, [%{unread: ^window, room: 0, bytes_in: ^window}]},
+                 Tether.streams(server)
+               )
+             end)
+
+      # It reads; credit comes, the send finishes, and the wait is over.
+      test = self()
+      send(handler, {:run, fn theirs -> send(test, {:read, read_all(theirs)}) end})
+      assert :ok = Task.await(writer, 30_000)
+      assert {:ok, [%{credit_wait_ms: nil, bytes_out: sent}]} = Tether.streams(c)
+      assert sent == byte_size(bytes)
+
+      assert eventually(fn ->
+               match?({:ok, [%{bytes_in: ^sent}]}, Tether.streams(server))
+             end)
+
+      :ok = Stream.close(stream)
+      assert_receive {:read, {:eof, ^bytes}}, 30_000
+    end
+
+    test "a peer that is not running is :disconnected" do
+      assert {:error, :disconnected} = Tether.streams(:no_such_peer)
+    end
+  end
+
+  defp ids(peer) do
+    {:ok, streams} = Tether.streams(peer)
+    Enum.map(streams, & &1.id)
+  end
+
+  defp wait(peer) do
+    {:ok, [%{credit_wait_ms: wait}]} = Tether.streams(peer)
+    wait
+  end
+
+  defp read_exactly(stream, n, acc \\ []) do
+    case IO.iodata_length(acc) do
+      ^n ->
+        {:ok, IO.iodata_to_binary(acc)}
+
+      _ ->
+        case Stream.recv(stream, 10_000) do
+          {:ok, bytes} -> read_exactly(stream, n, [acc | bytes])
+          other -> other
+        end
+    end
+  end
+
   describe "telemetry" do
     test "a stream's open and close, with its bytes each way" do
       {_l, c, _s} = pair()
@@ -671,11 +821,15 @@ defmodule Tether.StreamTest do
       :ok = Stream.close(stream)
       assert {:eof, "12345"} = read_all(stream)
 
-      assert_receive {:event, [:tether, :stream, :open], _, %{open: :echo, side: :opened}}, 5_000
+      opened = stream.id
+
+      assert_receive {:event, [:tether, :stream, :open], _,
+                      %{stream: ^opened, open: :echo, side: :opened}},
+                     5_000
 
       assert_receive {:event, [:tether, :stream, :close],
                       %{bytes_in: 5, bytes_out: 5, duration: duration},
-                      %{reason: :normal, side: :opened}},
+                      %{stream: ^opened, reason: :normal, side: :opened}},
                      5_000
 
       assert is_integer(duration)

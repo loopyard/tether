@@ -151,6 +151,10 @@ end
 
 A peer too busy to answer within the timeout (a second) is `{pid, {:error, :timeout}}` instead, and is the one to look at. A client is the same `Tether.info/1` on its own side. Every field is described under `t:Tether.info/0`; each heartbeat of each connection also sends the numbers among them as a `[:tether, :connection, :stats]` event, for charts.
 
+`quiet_ms` counts from anything the other side sent, part of a frame included; `answered_ms` from the last ping it answered, and `unanswered_pings` is how many it has not answered yet. On a link busy with a big frame the first stays low while the second grows: the pings wait behind it. One or two unanswered is a busy link; more is a far end that has stopped answering. `address` is the other side's `{ip, port}`, and over TLS `tls` is the session's version and cipher.
+
+`Tether.streams/1` lists a connection's open streams. A stream whose `credit_wait_ms` grows is one whose reader is behind: its sender has sent a window and waits for the other side to read.
+
 ## Close one connection
 
 `Tether.kick/1` closes a connection as if the network had dropped it. A listener's peer is named by its id:

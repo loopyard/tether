@@ -645,7 +645,7 @@ defmodule Tether.Test.Simulation do
   end
 
   defp act(w, {:written, pid, cid, bytes}) do
-    if w.peers[pid].writer == cid, do: step(w, pid, {:written, bytes}), else: w
+    if w.peers[pid].writer == cid, do: step(w, pid, {:written, bytes, w.now}), else: w
   end
 
   defp act(w, {:answer, pid, handler, event}) do
