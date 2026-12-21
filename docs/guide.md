@@ -37,6 +37,11 @@ To grow it, add a clause: a side built before answers the new message
 `{:error, :not_understood}`. To change what a message means, add a
 version. See [evolving.md](evolving.md).
 
+A message is held whole on both sides. For bytes too big for one, a
+file or a forwarded TCP port, open a stream on the same connection
+(`Tether.Stream`, [streams.md](streams.md)) and accept it in a
+`handle_stream/2` clause.
+
 ## 2. The side that listens
 
 ```elixir

@@ -623,12 +623,16 @@ defmodule Tether do
   # A timeout as call/3, cast/3 and sync/2 take it: when the peer stops
   # taking the request (`by`), and how long the caller waits, a second
   # past that, so one taken just before `by` is answered in time.
-  defp deadline(:infinity), do: {:infinity, :infinity}
+  # When the peer stops trying (`by`, monotonic milliseconds), and how
+  # long the caller waits for it to say so: a second more.
+  @doc false
+  @spec deadline(timeout()) :: {integer() | :infinity, timeout()}
+  def deadline(:infinity), do: {:infinity, :infinity}
 
-  defp deadline(timeout) when is_integer(timeout) and timeout >= 0,
+  def deadline(timeout) when is_integer(timeout) and timeout >= 0,
     do: {now() + timeout, timeout + 1_000}
 
-  defp deadline(timeout) do
+  def deadline(timeout) do
     raise ArgumentError,
           "timeout must be a non-negative integer (milliseconds) or :infinity, got: " <>
             inspect(timeout)
@@ -653,7 +657,9 @@ defmodule Tether do
 
   # A peer that isn't there was never asked. One that ended while this
   # waited may have sent it first.
-  defp request(peer, message, timeout \\ 5_000) do
+  @doc false
+  @spec request(GenServer.server(), term(), timeout()) :: term()
+  def request(peer, message, timeout \\ 5_000) do
     case resolve_registry(peer) do
       nil -> {:error, :disconnected}
       server -> GenServer.call(server, message, timeout)

@@ -30,11 +30,13 @@ begin
     snonce, binding}.
   - The revisions of the handshake a side speaks are a pair <r5?, r6?> of
     public names, 'y' where it speaks that one. Every side speaks '5'.
-    Without -D=REVS no side speaks another, as no build does today: the
-    pair is <'y', 'n'> and the pick is '5'. -D=REVS adds a second
-    revision, '6', that a side may speak or not, with the same frames as
-    '5' (the code has one such for its tests, Handshake.client/5 and
-    server/5): the server picks '6' when both pairs say 'y' for it, else
+    Without -D=REVS no side speaks another, as a build from before
+    streams does not: the pair is <'y', 'n'> and the pick is '5'.
+    -D=REVS adds the second revision, '6', that a side may speak or not,
+    with the same handshake frames as '5' (revision 6 adds streams'
+    frames after the handshake, and nothing to it). A build with streams
+    speaks both, so -D=REVS is today's mix of builds: the server picks
+    '6' when both pairs say 'y' for it, else
     '5' (highest/2), and the client takes the pick only if it is what the
     two pairs give (picked/4). Two sides with no revision in common have
     no rule: the server refuses ({:refused, :handshake, revisions}),
@@ -113,7 +115,8 @@ macros: tr(r, rc, rs, name, vc, vs, v, fc, fs, nc, ns, b) = <r, rc, rs, name, vc
 #endif
 
 // Whether a side speaks the second revision, '6': as it likes with
-// -D=REVS, and never without it (no build speaks one today).
+// -D=REVS (a build with streams speaks it, one from before does not),
+// and never without it.
 #ifdef REVS
 macros: r6(x) = x
 #else

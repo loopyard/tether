@@ -1,0 +1,319 @@
+# Streams: ordered bytes over a connection you already have
+
+A stream is an ordered, two-way flow of bytes between the two ends of a
+Tether connection: what one might call a port or a channel. It rides the
+same socket, the same TLS session and the same identity as the calls and
+casts on that connection. Neither end dials anything new, and nothing is
+proven twice. It is for what doesn't fit in a message: a file, a
+database dump, a TCP connection forwarded from one machine to the other.
+
+It is called a stream, not a port, because `Port` in Erlang and Elixir is
+an operating system process, and a port is also a TCP port number.
+
+## Copy a file
+
+The side that has the file opens a stream and writes into it. The other
+side's handler accepts it by returning what to do with it.
+
+```elixir
+# The sender
+{:ok, stream} = Tether.Stream.open(hq, {:upload, "report.pdf"})
+File.stream!("report.pdf", 65_536) |> Enum.into(stream)
+:ok = Tether.Stream.close(stream)
+
+# The receiver's handler
+@impl true
+def handle_stream({:upload, name}, _peer) when is_binary(name) and byte_size(name) <= 255 do
+  path = Path.join("/srv/uploads", Path.basename(name))
+  {:accept, fn stream -> Enum.into(stream, File.stream!(path)) end}
+end
+```
+
+A `Tether.Stream` is `Enumerable` (the bytes as they come, until the
+other side closes its end) and `Collectable` (each item written in
+order). `close/1` ends this side's direction; the other side's reads end
+in `:eof`. A stream that ends any other way (reset, the connection lost)
+raises `Tether.Stream.Error` in an `Enum` function, so a copy cut short
+is never taken for a whole one.
+
+## Forward a TCP connection
+
+```elixir
+# For each connection accepted on a local port (listening with
+# `exit_on_close: false`, so a socket half closed can still be written):
+# socket to stream in a task, stream to socket here. Each direction ends
+# by itself, and the stream's owner returns once both have.
+def forward(socket, peer, port) do
+  {:ok, stream} = Tether.Stream.open(peer, {:tcp, port})
+  sending = Task.async(fn -> pump(socket, stream) end)
+  Enum.each(stream, &:gen_tcp.send(socket, &1))
+  :gen_tcp.shutdown(socket, :write)
+  Task.await(sending, :infinity)
+end
+
+defp pump(socket, stream) do
+  case :gen_tcp.recv(socket, 0) do
+    {:ok, bytes} ->
+      :ok = Tether.Stream.send(stream, bytes)
+      pump(socket, stream)
+
+    {:error, _closed} ->
+      Tether.Stream.close(stream)
+  end
+end
+```
+
+The other end connects to the port in its handler and does the same the
+other way round. Both examples are run by `test/stream_test.exs`.
+
+## The API
+
+| | |
+|---|---|
+| `open(peer, open, timeout \\ 5000)` | `{:ok, stream}` once the other side's handler accepted it |
+| `send(stream, iodata, timeout \\ 5000)` | `:ok` once every byte is within the window and handed to the connection |
+| `recv(stream, timeout \\ 5000)` | `{:ok, bytes}`, whatever has come; `:eof` once the other side closed |
+| `close(stream)` | this side sends no more; the other side reads to `:eof` |
+| `reset(stream, reason \\ :reset)` | both directions end now; the other side is told `{:reset, reason}` |
+| `controlling_process(stream, pid)` | hand it to another process |
+| `handle_stream(open, peer)` in `Tether.Handler` | `{:accept, fun}`, run with the stream in a process of its own, or `{:refuse, reason}` |
+
+## The decisions
+
+### 1. The model: a socket inside the connection
+
+Either end opens a stream with a small term saying what it is for, the
+*open*. It is plain data, sent as bytes of its own, and matched by the
+other side's `handle_stream/2` clauses exactly as a call's message is
+matched by `handle_call/2`: a clause that matches decides, and no clause
+is a refusal, `{:error, {:refused, :not_understood}}`. A refusal carries
+a reason, plain data, which the opener is given.
+
+Once accepted, bytes flow both ways, in order, each direction ending on
+its own (`close/1`, a half-close, as `:gen_tcp.shutdown(socket, :write)`)
+or both at once (`reset/2`, an abort with a reason).
+
+A stream lives inside one connection and dies with it. Nothing is
+resumed or replayed on the next connection: a higher layer resumes, as a
+file copy would by asking for the bytes from an offset it kept. Who the
+other end is, and what it may do, is the connection's: the stream has no
+handshake of its own.
+
+### 2. The Elixir shape: passive, like a socket in `active: false`
+
+What `open/3` returns is a handle, `%Tether.Stream{}`, and the process
+that opened it (or whose handler accepted it) owns it, as a socket's
+controlling process does. Data is taken with `recv/2`, never pushed into
+a mailbox.
+
+The choice was between that and the `active: :once` messages of
+`:gen_tcp` and `:ssl` (`{:tether_stream, stream, {:data, bytes}}`).
+Passive won because:
+
+- **Reading is what grants credit.** The window (3, below) opens again
+  as bytes are taken. With `recv/2` "taken" means read by the
+  application; with messages it would mean "in a mailbox", which is the
+  unbounded buffer flow control exists to prevent, unless every message
+  were re-armed by hand.
+- **`Enumerable` and `Collectable` fall out of it.** A file copy is
+  `Enum.into/2` each way.
+- **A proxy is one process per direction**, which is how `:gen_tcp`
+  proxies are written anyway, and which cannot deadlock: `send/3` may be
+  called from any process, so one process writes while another reads.
+- **Active mode can come later without a wire change.** It is a choice
+  of how one side delivers bytes, not of what crosses.
+
+One message does arrive unasked: when a stream ends abnormally (reset by
+the other side, or its connection lost) and not by its owner's own
+`reset/2`, the owner is sent `{:tether_stream, stream, {:closed,
+reason}}`, once, so a process that holds a stream and is not reading it
+hears that it is gone. A stream that ends cleanly, both directions
+closed, sends nothing.
+
+### 3. Flow control: a window of 1 MB a stream, opened on reading
+
+Each side says how many bytes of each stream it will hold unread, its
+*window*: `stream_window_bytes:`, 1 MB by default, in the open and the
+accept. A sender never has more than the window outstanding. The
+receiver opens it again as the application reads: once it has read half
+a window since it last said so, it sends a credit for what was read.
+Data past the window closes the connection as `:overloaded`, as casts
+past their window do.
+
+Why 1 MB and half of it: data goes in frames of 64 KB, the part size
+messages use, so a window is 16 frames and a credit is sent every 8. A
+sender with credit for half a window keeps the link busy while the credit
+for the other half is on its way, so one stream moves at about a window
+per round trip: 1 MB per 100 ms is 10 MB/s on a long link, and far more
+on a short one. Larger windows go faster on long links and cost memory
+on every stream; `stream_window_bytes:` is the knob.
+
+`send/3` returns once all its bytes are within the window and handed to
+the connection's writer: **accepted by this side, not delivered**, as
+`cast/3`'s `:ok` is. It waits for credit for up to `timeout`. Past it,
+some of the bytes may have gone and some not, so the stream can't be
+trusted to be whole: it is reset (`:timeout`), and `send/3` returns
+`{:error, :timeout}`. Only one `send/3` may wait on a stream at a time,
+and one `recv/2`; another is `{:error, :busy}`.
+
+### 4. Fairness: messages first, streams by turns, 64 KB at a time
+
+One TCP connection carries everything, so the writer decides what goes
+next. A call, a cast, a reply, an acknowledgement or a ping is written as
+soon as the writer takes it. Between two of them goes one 64 KB slice of
+whatever is bulk: a message in parts, or a frame of a stream, the
+streams taking turns. So a call waits behind at most one slice of each
+kind, however many megabytes a stream has queued, and no stream waits
+for another to finish.
+
+Streams take no more than half of `max_send_queue_bytes:` of the send
+queue (4 MB by default): past that a `send/3` waits for the writer, as
+it waits for credit, and a call or cast still has the other half before
+it is `:busy`.
+
+TCP's own head-of-line blocking stays: a lost packet holds up every
+stream and every message on the connection until it is sent again. A
+stream that must not wait on the others belongs on a connection of its
+own.
+
+Bounds, each a named option with a default in
+[operations.md](operations.md): `max_streams:` (32) open on a
+connection, opened by either side; a stream's data in frames of 64 KB or
+the other side's `max_frame_bytes:`, if that is smaller; `stream_window_bytes:`
+(1 MB) held unread for each, so at most 32 MB a connection. On a
+listener, the window of every stream a client opens is taken from
+`max_listener_bytes:` while the stream is open; past it the stream is
+refused `:busy`.
+
+### 5. The wire: revision 6
+
+Streams are seven frames that revision 5 doesn't have. A peer that
+speaks only revision 5 could not read them, so they are **revision 6**,
+and this build speaks 5 and 6. Two builds that both speak 6 use it; with
+a peer that speaks only 5 the connection is revision 5, exactly as
+before, and `open/3` returns `{:error, :unsupported}` without sending
+anything. The handshake itself is the same in both revisions: revision 6
+adds frames after it, and nothing to the hello.
+
+| Frame | From | |
+|---|---|---|
+| `{:open, id, open, window}` | the opener | `open` the ETF bytes of the open term; `window` its own window |
+| `{:accept, id, window}` | the other side | its window |
+| `{:refuse, id, reason}` | the other side | `reason` the ETF bytes of a term |
+| `{:bytes, id, bytes}` | either | 1 to 65,536 bytes of the stream, within the window |
+| `{:credit, id, n}` | either | `n` more bytes may be sent to it |
+| `{:end, id}` | either | it sends no more on this stream |
+| `{:reset, id, reason}` | either | the stream is over, both ways; `reason` the ETF bytes of a term |
+
+Ids are the opener's: a client numbers its streams 1, 3, 5, ..., a
+server 2, 4, 6, ..., each bigger than the last, up to 2^31 - 1, never
+used twice on a connection. A new connection starts again.
+
+What a receiver does with what it doesn't expect:
+
+| What arrives | Then |
+|---|---|
+| any stream frame on a revision 5 connection | closes, `:not_an_envelope`, as revision 5 always did |
+| an open with an id of the other side's parity, not above its last, or past 2^31 - 1; or a `window` that is not 1 to 2^31 - 1 | closes, `:not_an_envelope` |
+| an open while `max_streams` are open | refused `:busy`, and stays up |
+| any frame for an id that was never opened | closes, `:not_an_envelope` |
+| any frame for a stream that is over (it was reset, or finished) | ignored: the two ends cross, and a frame on its way when a reset left is honest |
+| `bytes` past the window | closes, `:overloaded` |
+| `bytes` or `end` after that side's `end`, an empty `bytes`, a credit that is not 1 to 2^31 - 1 or that makes the window more than 2^31 - 1, an `accept` or `refuse` for a stream not waiting for one | closes, `:not_an_envelope` |
+
+None of these crashes anything: each is a clause of the connection's
+pure core (`Tether.Peer.Core`), and the listener and every other
+connection go on. Stream data is opaque bytes, never decoded. The open
+and the reasons are terms, decoded where they are used (the handler's
+process, the caller), with `[:safe]`, checked to be plain data, and
+bounded by `max_frame_bytes:`, as a message is.
+
+`test/revisions/6.txt` pins every frame of revision 6, and
+`test/revisions/5.txt` still holds for revision 5.
+
+### 6. The handler: an optional `handle_stream/2`
+
+```elixir
+@callback handle_stream(open :: term(), Tether.Handler.peer()) ::
+            {:accept, (Tether.Stream.t() -> term())} | {:refuse, reason :: term()}
+```
+
+It runs in a process of its own, as a call's handler does, so it can
+take its time to decide, and given the open and the `peer` (its id, its
+hello, the version). `{:accept, fun}` accepts, and `fun` is run with the
+stream in the same process, which owns the stream: when it returns, the
+stream is closed as its owner ending (7, below). `{:refuse, reason}`
+refuses with a reason the opener is given. A handler without
+`handle_stream/2`, or none at all, refuses every stream
+`:not_understood`, so existing handlers are untouched. Either side may
+open, so a client's handler takes streams from its server the same way.
+
+A handler that raises is `{:refused, :raised}`; one that returns
+anything else is `{:refused, :bad_reply}`.
+
+### 7. Lifecycle: the owner, the connection, and telling
+
+| What happens | The stream |
+|---|---|
+| the owner returns or exits normally | this side's direction is closed (the other side reads to `:eof`); if the other direction is still open it is reset, `:closed` |
+| the owner crashes | reset, `:owner_down` |
+| `open/3` times out | reset, `:timeout`; the other side's handler may have started, and is stopped |
+| the connection ends | over: waiting calls return `{:error, :disconnected}`, the owner is told `{:closed, :disconnected}`, and a handler's process is stopped, as a call's is |
+| the other side resets | waiting and later calls return `{:error, {:reset, reason}}`, after whatever had already come; the owner is told |
+
+So no byte is lost without its owner being told the stream did not end
+well: a read ends in `:eof` only if the other side closed its direction
+and every byte before it was read.
+
+Telemetry: `[:tether, :stream, :open]` when a stream is accepted, and
+`[:tether, :stream, :close]` when it is over, with its duration, its
+bytes each way and why it ended. A refused open is `[:tether, :refused]`
+with `what: :stream`, and a stream not opened at this side's own
+`max_streams` is `[:tether, :busy]` with `what: :stream`.
+
+### 8. Security
+
+- **Limits are checked before anything is held.** An open past
+  `max_streams`, or past the listener's budget, is refused with a frame
+  and costs a few words. Opens are numbered and the numbers only grow, so
+  an open can't be replayed to take a slot twice.
+- **A peer can't make this side buffer more than it granted.** The
+  window is this side's to say, and data past it closes the connection.
+- **No term from the other side is decoded where it could hurt.** Data
+  is bytes. The open and the reasons are decoded in the process that uses
+  them, safely, as messages are, never in the connection's process.
+- **Nothing of a stream is logged.** Not its data, not its open, not
+  its reasons, and, since #96, no option value: a refused open is a
+  telemetry event with its reason's name.
+
+## What it costs, measured
+
+`bench/streams.exs`, not run by CI: both ends in one BEAM on one laptop
+(10 schedulers), on loopback, with a load average near 120 from other
+work, so treat the numbers as rough. 256 MB from client to server; each
+rate is the median of three runs.
+
+| | TLS 1.3 | TCP |
+|---|---|---|
+| One stream | 790 MB/s | 1,925 MB/s |
+| Eight streams at once | 831 MB/s | 1,925 MB/s |
+| Calls of 512 KB, one at a time | 611 MB/s | 1,274 MB/s |
+| Casts of 512 KB, then a sync | 729 MB/s | 1,984 MB/s |
+
+A stream moves bytes as fast as casts do, and needs no piece to fit in a
+frame or a message to hold it whole. Calls wait a round trip each.
+
+The time a small call takes, while the 256 MB cross:
+
+| | TLS 1.3 | TCP |
+|---|---|---|
+| Alone | 0.08 ms (p99 0.17) | 0.08 ms (p99 0.16) |
+| Beside one stream | 1.22 ms (p99 1.73) | 0.52 ms (p99 0.72) |
+| Beside the same bytes as casts | 1.39 ms (p99 2.41) | 0.81 ms (p99 1.74) |
+
+A call waits behind at most a frame of each busy stream, 64 KB, where
+beside casts it waits behind whole 512 KB messages.
+
+Memory stays flat: `test/stream_large_test.exs` sends 256 MB each way,
+made as it goes and read as it comes, and the node's binaries grow by
+about 2 MB, a peer's heap by under 64 KB.

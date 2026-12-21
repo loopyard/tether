@@ -357,7 +357,7 @@ defmodule Tether.FuzzTest do
         :ok = :gen_tcp.send(s, :erlang.term_to_binary(hello()))
         {:ok, welcome} = :gen_tcp.recv(s, 0, 1_000)
 
-        assert {:welcome, 5, <<5::32>>, 1, <<1::32>>, <<1_048_576::32>>, theirs, _, _} =
+        assert {:welcome, 6, <<5::32, 6::32>>, 1, <<1::32>>, <<1_048_576::32>>, theirs, _, _} =
                  :erlang.binary_to_term(welcome)
 
         assert :erlang.binary_to_term(theirs) == %{site: "here"}

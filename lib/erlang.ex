@@ -7,13 +7,17 @@ defmodule :tether do
   Use `-behaviour(tether).` in a handler. The second argument is a map
   with the fields described in `t:Tether.Handler.peer/0`. Return the reply
   directly from `handle_call/2`. Tether ignores the return of `handle_cast/2`.
+  `handle_stream/2` returns `{accept, Fun}` or `{refuse, Reason}`; see
+  `Tether.Stream`.
 
   See the [Erlang supervisor and handler](https://github.com/loopyard/tether/blob/main/examples/tether_ping.erl).
   """
 
   @callback handle_call(Tether.message(), Tether.Handler.peer()) :: Tether.message()
   @callback handle_cast(Tether.message(), Tether.Handler.peer()) :: term()
-  @optional_callbacks handle_call: 2, handle_cast: 2
+  @callback handle_stream(Tether.message(), Tether.Handler.peer()) ::
+              {:accept, (Tether.Stream.t() -> term())} | {:refuse, term()}
+  @optional_callbacks handle_call: 2, handle_cast: 2, handle_stream: 2
 
   @doc "Child spec for a supervised listener. See `Tether.Listener` for options."
   @spec listener_child_spec(keyword()) :: Supervisor.child_spec()

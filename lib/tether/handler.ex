@@ -109,7 +109,23 @@ defmodule Tether.Handler do
   @doc "Takes a cast. What it returns is ignored."
   @callback handle_cast(message :: term(), peer()) :: term()
 
-  @optional_callbacks handle_call: 2, handle_cast: 2
+  @doc """
+  Decides on a stream the other side opened (`Tether.Stream.open/3`),
+  from what it said the stream is for, `open`. It runs in a process of
+  its own, as a call's handler does.
+
+  `{:accept, fun}` accepts it: `fun` is run with the stream in the same
+  process, which owns it, and when `fun` returns this side's direction is
+  closed. `{:refuse, reason}` refuses it, and the opener is given
+  `{:error, {:refused, reason}}`; `reason` is plain data of at most 1 KB.
+  No clause for `open`, or no `handle_stream/2` at all, is a refusal
+  `:not_understood`; one that raises is `:raised`, and anything else it
+  returns `:bad_reply`.
+  """
+  @callback handle_stream(open :: term(), peer()) ::
+              {:accept, (Tether.Stream.t() -> term())} | {:refuse, reason :: term()}
+
+  @optional_callbacks handle_call: 2, handle_cast: 2, handle_stream: 2
 
   @doc false
   # Runs `handler.fun(message, peer)`: `{:ok, result}`, or
@@ -120,7 +136,7 @@ defmodule Tether.Handler do
   # of the stack is that function, called with these two arguments. One
   # raised by a function it calls has that function on top, and is a
   # failure like any other.
-  @spec run(module(), :handle_call | :handle_cast, term(), peer()) ::
+  @spec run(module(), :handle_call | :handle_cast | :handle_stream, term(), peer()) ::
           {:ok, term()} | :not_understood
   def run(handler, fun, message, peer) do
     if function_exported?(handler, fun, 2) do

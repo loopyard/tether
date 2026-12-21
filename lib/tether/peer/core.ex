@@ -77,6 +77,14 @@ defmodule Tether.Peer.Core do
   #   * `{:handled, seq, complaint}`, `{:inbox_exit, reason}`: the inbox.
   #   * `{:refused, :reply, reason}`: a caller could not decode its reply.
   #   * `{:gone, tag}`: a process monitored under `tag` is gone.
+  #   * A stream's (revision 6, `Tether.Streams`): requests
+  #     `{:stream_open, bytes, by}`, `{:stream_send, id, conn, bytes, by}`,
+  #     `{:stream_recv, id, conn, by}`, `{:stream_close, id, conn}`,
+  #     `{:stream_reset, id, conn, reason}` and `{:stream_owner, id, conn,
+  #     pid}`; and `{:stream_timeout, conn, what, id}`,
+  #     `{:stream_owner_down, conn, id, reason}`, `{:stream_decided, conn,
+  #     id, {:accept, pid} | {:refuse, bytes}}`, `{:stream_handler_down,
+  #     conn, id}`, `{:stream_over_budget, conn, id}`.
   #
   # ## Effects
   #
@@ -96,7 +104,11 @@ defmodule Tether.Peer.Core do
   # id; answered `{:registered, result, now}`), `:open_writer` (the writer
   # alone), `:kill_connector`, `{:log, level, text}`,
   # `{:telemetry, event, meta, args}`, `:stop_soon`, `{:stop, reason}`,
-  # `{:drain, ms}`, `{:flush, ms}`.
+  # `{:drain, ms}`, `{:flush, ms}`. A stream's: `{:send_stream, id, data,
+  # size}` (bytes for the writer to send in the stream's turn),
+  # `{:start_stream_handler, conn, id, open, window}`,
+  # `{:kill_stream_handler, conn, id}`, `{:stream_gone, conn, id}`,
+  # `{:stream_tell, pid, conn, id, {:closed, why}}`.
   #
   # ## Where it is
   #
@@ -111,7 +123,7 @@ defmodule Tether.Peer.Core do
   # `:stopped`. `status` is what watchers and `info` are told of that:
   # `:up`, `:down` or `:replaced`.
 
-  alias Tether.{Backoff, Calls, Casts, Codec, Outbox, Running}
+  alias Tether.{Backoff, Calls, Casts, Codec, Outbox, Running, Streams}
 
   # A message (a call's, a cast's or a reply) longer than this goes in
   # parts: its frame says how long it is, and its bytes follow in frames
@@ -120,6 +132,12 @@ defmodule Tether.Peer.Core do
   # How many messages each side may have said are coming in parts and
   # not yet sent whole: a receiver keeps a few words for each.
   @most_in_parts 64
+  # The revision of the wire that has streams (`Tether.Stream`), and the
+  # most bytes of a stream in one frame: the size of a part.
+  @streams 6
+  @stream_frame 65_536
+  # The most bytes a reason (a refusal's, a reset's) may be.
+  @max_reason 1_024
 
   @doc "How long a message may be and still go in one frame."
   @spec part() :: pos_integer()
@@ -134,8 +152,15 @@ defmodule Tether.Peer.Core do
   @type event :: term()
   @type effect :: term()
 
-  @typedoc "What `new/1` takes: who this end is, its limits and its times."
+  @typedoc """
+  What `new/1` takes: who this end is, its limits and its times. A config
+  that doesn't say `max_streams` or `stream_window` (a model's, a
+  trace's) has 32 streams of 1 MB.
+  """
   @type config :: %{
+          optional(:secret) => boolean(),
+          optional(:max_streams) => pos_integer(),
+          optional(:stream_window) => pos_integer(),
           role: :client | :server,
           name: term(),
           handler: module() | nil,
@@ -169,7 +194,18 @@ defmodule Tether.Peer.Core do
     %{
       role: config.role,
       name: config.name,
+      # Whether this side proves a secret in the handshake: what a
+      # refusal says to check depends on it.
+      # A config that doesn't say (a model's, a trace's) has one.
+      secret: Map.get(config, :secret, true),
       handler: config.handler,
+      # This connection's streams (Tether.Streams): new on each.
+      streams:
+        Streams.new(
+          config.role,
+          Map.get(config, :max_streams, 32),
+          Map.get(config, :stream_window, 1_048_576)
+        ),
       limits:
         Map.take(config, [
           :max_waiting,
@@ -340,6 +376,7 @@ defmodule Tether.Peer.Core do
       running: Running.size(core.running),
       running_bytes: core.running_bytes,
       syncs: map_size(core.syncs),
+      streams: Streams.size(core.streams),
       # Casts sent on this connection that the other side has not yet
       # said it handled, and the window they are held to.
       unacknowledged: if(sending, do: sending.next - sending.acked, else: 0),
@@ -544,8 +581,9 @@ defmodule Tether.Peer.Core do
   defp on({:send_failed, _reason}, core), do: core
 
   # The writer has got `bytes` more out.
+  # Streams waiting for the writer go on.
   defp on({:written, bytes}, %{writer: true, outbox: outbox} = core) when outbox != nil,
-    do: %{core | outbox: Outbox.written(outbox, bytes)}
+    do: pump(%{core | outbox: Outbox.written(outbox, bytes)})
 
   defp on({:written, _bytes}, core), do: core
 
@@ -755,6 +793,169 @@ defmodule Tether.Peer.Core do
         # other side reads: it could never be sent.
         {:error, :too_big} -> reply(core, from, {:error, {:invalid, :too_big}})
       end
+    end
+  end
+
+  # ---- streams, from this side (Tether.Stream) ----
+
+  # A stream is opened with what it is for, as bytes its caller checked
+  # and encoded: the other side's handler decides on it. Never sent to a
+  # peer on a revision before streams, past this side's `max_streams`, or
+  # bigger than a frame the other side reads.
+  defp on({:request, {caller, _tag} = from, {:stream_open, bytes, by}, now}, core)
+       when is_binary(bytes) do
+    cond do
+      core.revision < @streams ->
+        reply(core, from, {:error, :unsupported})
+
+      by != :infinity and by <= now ->
+        reply(core, from, {:error, :timeout})
+
+      true ->
+        envelope = {:open, Streams.max_id(), bytes, Streams.max_window()}
+        size = byte_size(Codec.encode(envelope))
+
+        with {:ok, id, streams} <- Streams.next(core.streams),
+             :ok <- fits(core, size),
+             true <- Outbox.room?(core.outbox, size) do
+          window = streams.window
+          timed? = by != :infinity
+
+          stream = %{
+            Streams.stream(:opening, Codec.named(bytes), window, 0, now)
+            | opener: {from, timed?},
+              owner: caller
+          }
+
+          core = %{core | streams: Streams.put(streams, id, stream)}
+          # Its caller owns it: one that goes before the answer comes
+          # leaves a stream no one holds, which is reset.
+          core = emit(core, {:monitor, owner(core, id), caller})
+
+          core =
+            if timed?,
+              do: emit(core, {:start_timer, stream_timer(core, :open, id), by - now}),
+              else: core
+
+          send_frame(core, {:open, id, bytes, window})
+        else
+          {:error, :busy} -> busy(core, from, :stream, :max_streams)
+          {:error, :too_big} -> reply(core, from, {:error, {:invalid, :too_big}})
+          false -> busy(core, from, :stream, :max_send_queue_bytes)
+        end
+    end
+  end
+
+  # Bytes go as the other side has room for them, a frame at a time, and
+  # its sender waits for the rest (pump/1) until `by`.
+  defp on({:request, from, {:stream_send, id, conn, bytes, by}, now}, core)
+       when is_binary(bytes) do
+    case mine(core, id, conn) do
+      {:ok, stream} ->
+        timed? = by != :infinity
+
+        cond do
+          stream.reset != nil -> reply(core, from, {:error, {:reset, {:said, stream.reset}}})
+          stream.out != :open -> reply(core, from, {:error, :closed})
+          stream.sender != nil -> reply(core, from, {:error, :busy})
+          bytes == "" -> reply(core, from, :ok)
+          timed? and by <= now -> reply(core, from, {:error, :timeout})
+          true -> core |> wait_to_send(id, stream, from, bytes, timed? && by - now) |> pump()
+        end
+
+      {:error, why} ->
+        reply(core, from, {:error, why})
+    end
+  end
+
+  defp on({:request, from, {:stream_recv, id, conn, by}, now}, core) do
+    case mine(core, id, conn) do
+      {:ok, stream} ->
+        timed? = by != :infinity
+
+        cond do
+          stream.reader != nil ->
+            reply(core, from, {:error, :busy})
+
+          stream.unread_bytes > 0 or stream.in != :open or stream.reset != nil ->
+            deliver(core, id, stream, from)
+
+          timed? and by <= now ->
+            reply(core, from, {:error, :timeout})
+
+          true ->
+            core =
+              if timed?,
+                do: emit(core, {:start_timer, stream_timer(core, :recv, id), by - now}),
+                else: core
+
+            put_stream(core, id, %{stream | reader: {from, timed?}})
+        end
+
+      {:error, why} ->
+        reply(core, from, {:error, why})
+    end
+  end
+
+  defp on({:request, from, {:stream_close, id, conn}, _now}, core) do
+    case mine(core, id, conn) do
+      {:ok, stream} ->
+        cond do
+          stream.reset != nil ->
+            reply(core, from, {:error, {:reset, {:said, stream.reset}}})
+
+          stream.out != :open ->
+            reply(core, from, :ok)
+
+          # Its bytes are still going: the end would cut them off.
+          stream.sender != nil ->
+            reply(core, from, {:error, :busy})
+
+          true ->
+            core
+            |> end_out(id, stream)
+            |> reply(from, :ok)
+            |> settle(id)
+        end
+
+      {:error, why} ->
+        reply(core, from, {:error, why})
+    end
+  end
+
+  # Reset by this side: both directions end now, and its owner, who did
+  # it or whose stream it is, is not told.
+  defp on({:request, from, {:stream_reset, id, conn, reason}, _now}, core)
+       when is_binary(reason) do
+    case mine(core, id, conn) do
+      {:ok, stream} ->
+        core |> reply(from, :ok) |> reset_here(id, stream, reason, :reset, false)
+
+      {:error, :disconnected} ->
+        reply(core, from, {:error, :disconnected})
+
+      {:error, _over} ->
+        reply(core, from, :ok)
+    end
+  end
+
+  defp on({:request, {caller, _tag} = from, {:stream_owner, id, conn, pid}, _now}, core)
+       when is_pid(pid) do
+    case mine(core, id, conn) do
+      {:ok, %{owner: ^caller} = stream} ->
+        tag = owner(core, id)
+
+        core
+        |> emit({:demonitor, tag})
+        |> emit({:monitor, tag, pid})
+        |> put_stream(id, %{stream | owner: pid})
+        |> reply(from, :ok)
+
+      {:ok, _stream} ->
+        reply(core, from, {:error, :not_owner})
+
+      {:error, why} ->
+        reply(core, from, {:error, why})
     end
   end
 
@@ -978,6 +1179,129 @@ defmodule Tether.Peer.Core do
 
   defp on({:gone, _tag}, core), do: core
 
+  # ---- streams: timers, owners and handlers ----
+
+  # Each names its connection: one from a connection that has ended is
+  # nothing to this one, whose ids start again.
+  defp on({:stream_timeout, conn, what, id}, %{conn: conn, status: :up} = core) do
+    case {what, Streams.which(core.streams, id)} do
+      # No answer in time: told so, and the stream is reset, which stops
+      # the other side's handler if it is still deciding.
+      {:open, {:open, %{phase: :opening, opener: {from, _}} = stream}} ->
+        core
+        |> reply(from, {:error, :timeout})
+        |> push_frame(id, {:reset, id, Codec.encode(:timeout)})
+        |> remove(id, %{stream | opener: nil}, nil)
+
+      # Its bytes did not all go: some may have, so the stream can't be
+      # trusted to be whole, and is reset.
+      {:send, {:open, %{sender: {from, _bytes, true}} = stream}} ->
+        core
+        |> reply(from, {:error, :timeout})
+        |> reset_here(id, %{stream | sender: nil}, Codec.encode(:timeout), :timeout, true)
+
+      {:recv, {:open, %{reader: {from, true}} = stream}} ->
+        core |> reply(from, {:error, :timeout}) |> put_stream(id, %{stream | reader: nil})
+
+      _ ->
+        core
+    end
+  end
+
+  defp on({:stream_timeout, _conn, _what, _id}, core), do: core
+
+  # A stream's owner has gone. One that ended normally has ended its
+  # direction; if the other is still open, no one will read it, and the
+  # stream is reset (`:closed`). One that crashed resets it
+  # (`:owner_down`), as does the caller of an open that went before the
+  # answer came.
+  defp on({:stream_owner_down, conn, id, reason}, %{conn: conn, status: :up} = core) do
+    case Streams.which(core.streams, id) do
+      {:open, %{phase: :opening} = stream} ->
+        core
+        |> emit({:cancel_timer, stream_timer(core, :open, id)})
+        |> push_frame(id, {:reset, id, Codec.encode(:owner_down)})
+        |> remove(id, %{stream | opener: nil, owner: nil}, nil)
+
+      {:open, %{phase: :open} = stream} ->
+        stream = %{stream | owner: nil}
+
+        cond do
+          not orderly?(reason) ->
+            reset_here(core, id, stream, Codec.encode(:owner_down), :owner_down, false)
+
+          stream.reset != nil ->
+            core |> answer_all(id, stream, {:error, :closed}) |> remove_stream(id, :remote_reset)
+
+          true ->
+            {core, stream} =
+              if stream.out == :open,
+                do: {end_out(core, id, stream), get_stream(core, id)},
+                else: {core, stream}
+
+            if stream.in == :open,
+              do: reset_here(core, id, stream, Codec.encode(:closed), :closed, false),
+              else:
+                core |> answer_all(id, stream, {:error, :closed}) |> remove_stream(id, :normal)
+        end
+
+      _ ->
+        core
+    end
+  end
+
+  defp on({:stream_owner_down, _conn, _id, _reason}, core), do: core
+
+  # This side's handler has decided on a stream the other side opened:
+  # `{:accept, pid}` (the handler's process, its owner now) or `{:refuse,
+  # reason}` (as bytes it checked, and that fit).
+  defp on({:stream_decided, conn, id, decision}, %{conn: conn, status: :up} = core) do
+    case {decision, Streams.which(core.streams, id)} do
+      {{:accept, pid}, {:open, %{phase: :deciding} = stream}} when is_pid(pid) ->
+        core
+        |> put_stream(id, %{stream | phase: :open, owner: pid})
+        |> emit({:monitor, owner(core, id), pid})
+        |> send_frame({:accept, id, stream.window})
+        |> telemetry(:stream_open, [stream.open, :accepted])
+
+      {{:refuse, reason}, {:open, %{phase: :deciding}}} when is_binary(reason) ->
+        refuse_stream(core, id, reason, Codec.named(reason))
+
+      _ ->
+        core
+    end
+  end
+
+  defp on({:stream_decided, _conn, _id, _decision}, core), do: core
+
+  # A handler that ended without deciding (killed by a linked exit, say):
+  # refused as one that raised.
+  defp on({:stream_handler_down, conn, id}, %{conn: conn, status: :up} = core) do
+    case Streams.which(core.streams, id) do
+      {:open, %{phase: :deciding}} -> refuse_stream(core, id, Codec.encode(:raised), :raised)
+      _ -> core
+    end
+  end
+
+  defp on({:stream_handler_down, _conn, _id}, core), do: core
+
+  # A listener's peer could not take the stream's window from what all
+  # its listener's peers hold (`max_listener_bytes:`): refused :busy, as
+  # at `max_streams`.
+  defp on({:stream_over_budget, conn, id}, %{conn: conn, status: :up} = core) do
+    case Streams.which(core.streams, id) do
+      {:open, %{phase: :deciding}} ->
+        core
+        |> telemetry(:busy, [:stream_in, :max_listener_bytes])
+        |> refuse_stream(id, Codec.encode(:busy), :busy)
+
+      _ ->
+        core
+    end
+  end
+
+  defp on({:stream_over_budget, _conn, _id}, core), do: core
+
   # ---- what arrives ----
 
   # Replaced, and waiting for the client to read so and close: what it
@@ -1020,6 +1344,9 @@ defmodule Tether.Peer.Core do
   # slowly, and a frame of many megabytes on a slow link is not silence.
   defp on({:progress, now}, %{link: true} = core), do: %{core | last_heard: now}
   defp on({:progress, _now}, core), do: core
+
+  # Nor is a stream's bytes, which are held until they are read.
+  defp collect?({:bytes, _id, _bytes}, _size, _before, _now), do: false
 
   # A part is not worth a collection; the message it ended is.
   defp collect?({:part, _bytes}, _size, before, now),
@@ -1209,6 +1536,190 @@ defmodule Tether.Peer.Core do
     end
   end
 
+  # ---- streams, from the other side (revision 6) ----
+  #
+  # Each is checked against what this side knows of its id
+  # (Tether.Streams): a frame for a stream that is over is on its way
+  # from before the other side heard so, and is dropped; one for an id
+  # never opened, or that its stream can't be sent now, closes the
+  # connection. The open and the reasons are bytes, decoded where they
+  # are used: the handler's process, the caller.
+
+  defp arrived({:open, id, open, window}, %{revision: rev} = core, _size)
+       when rev >= @streams and is_binary(open) do
+    case Streams.theirs(core.streams, id, window) do
+      {:error, reason} ->
+        {:close, reason, core}
+
+      {:busy, streams} ->
+        {:ok, refuse_stream(%{core | streams: streams}, id, Codec.encode(:busy), :busy)}
+
+      # No handler on this side: nothing here takes a stream.
+      {:ok, streams} when core.handler == nil ->
+        core = %{core | streams: streams}
+        {:ok, refuse_stream(core, id, Codec.encode(:not_understood), :no_handler)}
+
+      {:ok, streams} ->
+        stream =
+          Streams.stream(:deciding, Codec.named(open), streams.window, window, core.last_heard)
+
+        {:ok,
+         %{core | streams: Streams.put(streams, id, stream)}
+         |> emit({:start_stream_handler, core.conn, id, open, streams.window})}
+    end
+  end
+
+  defp arrived({:accept, id, window}, %{revision: rev} = core, _size) when rev >= @streams do
+    case Streams.which(core.streams, id) do
+      :over ->
+        {:ok, core}
+
+      {:open, %{phase: :opening, opener: {from, timed?}} = stream}
+      when is_integer(window) and window >= 1 ->
+        if window > Streams.max_window() do
+          {:close, :not_an_envelope, core}
+        else
+          core =
+            if timed?, do: emit(core, {:cancel_timer, stream_timer(core, :open, id)}), else: core
+
+          {:ok,
+           core
+           |> put_stream(id, %{stream | phase: :open, credit: window, opener: nil})
+           |> reply(from, {:stream, id, core.conn})
+           |> telemetry(:stream_open, [stream.open, :opened])}
+        end
+
+      _ ->
+        {:close, :not_an_envelope, core}
+    end
+  end
+
+  defp arrived({:refuse, id, reason}, %{revision: rev} = core, _size)
+       when rev >= @streams and is_binary(reason) and byte_size(reason) <= @max_reason do
+    case Streams.which(core.streams, id) do
+      :over ->
+        {:ok, core}
+
+      {:open, %{phase: :opening, opener: {from, timed?}} = stream} ->
+        core =
+          if timed?, do: emit(core, {:cancel_timer, stream_timer(core, :open, id)}), else: core
+
+        {:ok,
+         core
+         |> reply(from, {:error, {:refused, {:said, reason}}})
+         |> remove(id, %{stream | opener: nil}, nil)}
+
+      _ ->
+        {:close, :not_an_envelope, core}
+    end
+  end
+
+  defp arrived({:bytes, id, bytes}, %{revision: rev} = core, _size)
+       when rev >= @streams and is_binary(bytes) and byte_size(bytes) > 0 and
+              byte_size(bytes) <= @stream_frame do
+    case Streams.which(core.streams, id) do
+      :over ->
+        {:ok, core}
+
+      # It reset the stream, and sends on it: dropped, as on one over.
+      {:open, %{phase: :open, reset: reset}} when reset != nil ->
+        {:ok, core}
+
+      {:open, %{phase: :open, in: :open} = stream} ->
+        case Streams.came(stream, bytes) do
+          {:ok, stream} ->
+            {:ok, wake(core, id, stream)}
+
+          {:error, :overloaded} ->
+            {:close, :overloaded,
+             log(
+               core,
+               :warning,
+               "tether: #{core.name}: a stream's bytes arrived past the window this side " <>
+                 "gave it (stream_window_bytes #{stream.window})"
+             )}
+        end
+
+      _ ->
+        {:close, :not_an_envelope, core}
+    end
+  end
+
+  defp arrived({:credit, id, n}, %{revision: rev} = core, _size) when rev >= @streams do
+    case Streams.which(core.streams, id) do
+      :over ->
+        {:ok, core}
+
+      {:open, %{phase: :open} = stream} ->
+        case Streams.credited(stream, n) do
+          {:ok, stream} -> {:ok, core |> put_stream(id, stream) |> pump()}
+          {:error, reason} -> {:close, reason, core}
+        end
+
+      _ ->
+        {:close, :not_an_envelope, core}
+    end
+  end
+
+  defp arrived({:end, id}, %{revision: rev} = core, _size) when rev >= @streams do
+    case Streams.which(core.streams, id) do
+      :over ->
+        {:ok, core}
+
+      {:open, %{phase: :open, reset: reset}} when reset != nil ->
+        {:ok, core}
+
+      {:open, %{phase: :open, in: :open} = stream} ->
+        {:ok, wake(core, id, %{stream | in: :ended})}
+
+      _ ->
+        {:close, :not_an_envelope, core}
+    end
+  end
+
+  defp arrived({:reset, id, reason}, %{revision: rev} = core, _size)
+       when rev >= @streams and is_binary(reason) and byte_size(reason) <= @max_reason do
+    case Streams.which(core.streams, id) do
+      :over ->
+        {:ok, core}
+
+      # Its opener gave up before this side's handler decided: it is
+      # stopped.
+      {:open, %{phase: :deciding} = stream} ->
+        {:ok,
+         core
+         |> emit({:kill_stream_handler, core.conn, id})
+         |> remove(id, stream, nil)}
+
+      {:open, %{phase: :opening, opener: {from, timed?}} = stream} ->
+        core =
+          if timed?, do: emit(core, {:cancel_timer, stream_timer(core, :open, id)}), else: core
+
+        {:ok,
+         core
+         |> reply(from, {:error, {:refused, {:said, reason}}})
+         |> remove(id, %{stream | opener: nil}, nil)}
+
+      # Told its owner now; read by its readers after what came before.
+      {:open, %{phase: :open, reset: nil} = stream} ->
+        said = {:reset, {:said, reason}}
+        {core, stream} = answer_sender(core, id, stream, {:error, said})
+
+        core =
+          if stream.owner,
+            do: emit(core, {:stream_tell, stream.owner, core.conn, id, {:closed, said}}),
+            else: core
+
+        {:ok, core |> put_stream(id, %{stream | reset: reason}) |> settle(id)}
+
+      {:open, %{phase: :open}} ->
+        {:ok, core}
+
+      _ ->
+        {:close, :not_an_envelope, core}
+    end
+  end
+
   defp arrived(_envelope, core, _size), do: {:close, :not_an_envelope, core}
 
   # A message said to come in parts, `n` bytes of it after the frame of
@@ -1346,6 +1857,300 @@ defmodule Tether.Peer.Core do
   # A reply goes to its caller as one that came whole does.
   defp whole(core, {:reply, ref}, bytes), do: arrived({:reply, ref, bytes}, core, 0)
 
+  # ---- streams: helpers ----
+
+  # A stream this side's caller holds, on the connection it came from.
+  defp mine(%{conn: conn} = core, id, conn) do
+    case Streams.which(core.streams, id) do
+      {:open, %{phase: :open} = stream} -> {:ok, stream}
+      {:open, _not_yet} -> {:error, :closed}
+      _over -> {:error, Streams.why(core.streams, id)}
+    end
+  end
+
+  defp mine(_core, _id, _conn), do: {:error, :disconnected}
+
+  defp get_stream(core, id) do
+    {:open, stream} = Streams.which(core.streams, id)
+    stream
+  end
+
+  defp put_stream(core, id, stream), do: %{core | streams: Streams.put(core.streams, id, stream)}
+
+  # The tags of a stream's owner's monitor and of its timers, which name
+  # the connection: ids start again on the next.
+  defp owner(core, id), do: {:stream_owner, core.conn, id}
+  defp stream_timer(core, what, id), do: {:stream_timeout, core.conn, what, id}
+
+  # `left`: how long it waits, or false for as long as it takes.
+  defp wait_to_send(core, id, stream, from, bytes, left) do
+    core =
+      if left, do: emit(core, {:start_timer, stream_timer(core, :send, id), left}), else: core
+
+    put_stream(core, id, %{stream | sender: {from, bytes, left != false}})
+  end
+
+  # Every sender waiting, a frame each in turn, while it has credit and
+  # the writer holds less than half of `max_send_queue_bytes:` (the other
+  # half is for calls and casts). The writer saying it wrote more, and
+  # credit from the other side, start it again.
+  defp pump(core) do
+    waiting =
+      for {id, %{sender: {_, _, _}, credit: credit}} <- Streams.all(core.streams),
+          credit > 0,
+          do: id
+
+    pump(core, waiting, false)
+  end
+
+  defp pump(core, [], false), do: core
+  defp pump(core, [], true), do: pump(core)
+
+  defp pump(core, [id | rest], _moved) do
+    if room_for_streams?(core) do
+      stream = get_stream(core, id)
+      {from, bytes, timed?} = stream.sender
+      {now, more, stream} = Streams.spend(stream, bytes, chunk(core))
+      head = bytes_head(id, byte_size(now))
+      core = push_lane(core, id, [head, now], byte_size(head) + byte_size(now))
+
+      if more == "" do
+        core =
+          if timed?, do: emit(core, {:cancel_timer, stream_timer(core, :send, id)}), else: core
+
+        core |> put_stream(id, %{stream | sender: nil}) |> reply(from, :ok) |> pump(rest, true)
+      else
+        core |> put_stream(id, %{stream | sender: {from, more, timed?}}) |> pump(rest, true)
+      end
+    else
+      core
+    end
+  end
+
+  defp room_for_streams?(%{outbox: nil}), do: false
+
+  defp room_for_streams?(%{outbox: outbox}),
+    do: Outbox.pending(outbox) < div(outbox.limit, 2)
+
+  # A frame of a stream's bytes holds at most 64 KB, and fits what the
+  # other side reads.
+  defp chunk(core), do: min(@stream_frame, max(1, core.their_frame - 32))
+
+  @doc """
+  The bytes before a stream's `n` bytes in their frame: `{:bytes, id,
+  bytes}` as ETF, written by hand so the bytes are not copied into it.
+  """
+  @spec bytes_head(pos_integer(), non_neg_integer()) :: binary()
+  def bytes_head(id, n) when id < 256, do: <<131, 104, 3, 119, 5, "bytes", 97, id, 109, n::32>>
+  def bytes_head(id, n), do: <<131, 104, 3, 119, 5, "bytes", 98, id::32, 109, n::32>>
+
+  # What has come goes to the reader waiting for it, if one is.
+  defp wake(core, id, stream) do
+    case stream.reader do
+      {from, timed?} ->
+        core =
+          if timed?, do: emit(core, {:cancel_timer, stream_timer(core, :recv, id)}), else: core
+
+        deliver(core, id, %{stream | reader: nil}, from)
+
+      nil ->
+        put_stream(core, id, stream)
+    end
+  end
+
+  # A read, answered: whatever has come, all of it (and credit for it,
+  # once half the window is read); else the end, or the reset.
+  defp deliver(core, id, stream, from) do
+    cond do
+      stream.unread_bytes > 0 ->
+        {data, stream, credit} = Streams.take(stream)
+        core = core |> put_stream(id, stream) |> reply(from, {:ok, data})
+
+        core =
+          if credit != nil and stream.in == :open and stream.reset == nil,
+            do: send_frame(core, {:credit, id, credit}),
+            else: core
+
+        settle(core, id)
+
+      stream.in == :ended ->
+        core |> put_stream(id, %{stream | in: :done}) |> reply(from, :eof) |> settle(id)
+
+      stream.in == :done ->
+        core |> put_stream(id, stream) |> reply(from, {:error, :closed})
+
+      true ->
+        core
+        |> put_stream(id, stream)
+        |> reply(from, {:error, {:reset, {:said, stream.reset}}})
+        |> settle(id)
+    end
+  end
+
+  # A stream that is done is let go: both directions ended and all of it
+  # read, or reset by the other side and all that came before read.
+  defp settle(core, id) do
+    case Streams.which(core.streams, id) do
+      {:open, %{reset: reset, unread_bytes: 0, in: into} = stream}
+      when reset != nil and into != :ended ->
+        core
+        |> answer_all(id, stream, {:error, {:reset, {:said, reset}}})
+        |> remove_stream(id, :remote_reset)
+
+      {:open, %{out: :ended, in: :done, unread_bytes: 0, reset: nil} = stream} ->
+        core |> answer_all(id, stream, {:error, :closed}) |> remove_stream(id, :normal)
+
+      _ ->
+        core
+    end
+  end
+
+  defp end_out(core, id, stream),
+    do: core |> push_frame(id, {:end, id}) |> put_stream(id, %{stream | out: :ended})
+
+  defp answer_sender(core, id, %{sender: {from, _bytes, timed?}} = stream, answer) do
+    core = if timed?, do: emit(core, {:cancel_timer, stream_timer(core, :send, id)}), else: core
+    {reply(core, from, answer), %{stream | sender: nil}}
+  end
+
+  defp answer_sender(core, _id, stream, _answer), do: {core, stream}
+
+  defp answer_reader(core, id, %{reader: {from, timed?}} = stream, answer) do
+    core = if timed?, do: emit(core, {:cancel_timer, stream_timer(core, :recv, id)}), else: core
+    {reply(core, from, answer), %{stream | reader: nil}}
+  end
+
+  defp answer_reader(core, _id, stream, _answer), do: {core, stream}
+
+  defp answer_all(core, id, stream, answer) do
+    {core, stream} = answer_sender(core, id, stream, answer)
+    {core, stream} = answer_reader(core, id, stream, answer)
+    put_stream(core, id, stream)
+  end
+
+  # Reset by this side (its owner, its owner's end, or a send that timed
+  # out): whoever waits on it is told it is closed, the other side is
+  # told why, after the bytes sent before, and its owner is told only if
+  # `tell?`.
+  defp reset_here(core, id, stream, reason, why, tell?) do
+    core = answer_all(core, id, stream, {:error, :closed})
+    stream = get_stream(core, id)
+    core = push_frame(core, id, {:reset, id, reason})
+
+    core =
+      if tell? and stream.owner,
+        do: emit(core, {:stream_tell, stream.owner, core.conn, id, {:closed, why}}),
+        else: core
+
+    remove(core, id, stream, why)
+  end
+
+  # This side's handler, or this side itself (no handler, `max_streams`
+  # open), refuses a stream the other side opened.
+  defp refuse_stream(core, id, reason, name) do
+    core = core |> send_frame({:refuse, id, reason}) |> telemetry(:refused, [:stream, name])
+
+    case Streams.which(core.streams, id) do
+      {:open, stream} -> remove(core, id, stream, nil)
+      _ -> core
+    end
+  end
+
+  defp remove_stream(core, id, reason), do: remove(core, id, get_stream(core, id), reason)
+
+  # Over: calls on it from now on are told it is closed, or that the
+  # other side reset it. `reason` is what telemetry says of a stream that
+  # was open (nil: no event).
+  defp remove(core, id, stream, reason) do
+    why = if stream.reset, do: {:reset, {:said, stream.reset}}, else: :closed
+
+    core =
+      core
+      |> emit({:demonitor, owner(core, id)})
+      |> emit({:stream_gone, core.conn, id})
+
+    core =
+      if reason != nil and stream.phase == :open,
+        do:
+          telemetry(core, :stream_close, [
+            stream.open,
+            stream.side,
+            stream.at,
+            stream.bytes_in,
+            stream.bytes_out,
+            reason
+          ]),
+        else: core
+
+    %{core | streams: Streams.delete(core.streams, id, why)}
+  end
+
+  # A stream's frame that goes after its bytes (`{:end, id}`, `{:reset,
+  # id, reason}`), in its turn with them (Tether.Peer.Writer).
+  defp push_frame(core, id, envelope) do
+    bytes = Codec.encode(envelope)
+    push_lane(core, id, bytes, byte_size(bytes))
+  end
+
+  defp push_lane(%{writer: true, outbox: outbox} = core, id, data, size) do
+    outbox = Outbox.queued(outbox, size)
+
+    core =
+      emit(
+        %{core | outbox: outbox, bytes_out: core.bytes_out + size},
+        {:send_stream, id, data, size}
+      )
+
+    if Outbox.over?(outbox), do: emit(core, :outbox_over), else: core
+  end
+
+  defp push_lane(core, _id, _data, _size), do: core
+
+  # The connection has ended, and every stream on it: an open still
+  # waiting is :interrupted, whoever waits on one is told :disconnected,
+  # and so is its owner, once; this side's handlers of the other side's
+  # streams are stopped, as its call handlers are.
+  defp end_streams(core) do
+    core =
+      :lists.foldl(
+        fn {id, stream}, core ->
+          core =
+            case stream.opener do
+              {from, timed?} ->
+                core =
+                  if timed?,
+                    do: emit(core, {:cancel_timer, stream_timer(core, :open, id)}),
+                    else: core
+
+                reply(core, from, {:error, :interrupted})
+
+              nil ->
+                core
+            end
+
+          {core, stream} = answer_sender(core, id, stream, {:error, :disconnected})
+          {core, stream} = answer_reader(core, id, stream, {:error, :disconnected})
+
+          core =
+            if stream.phase == :open and stream.owner,
+              do:
+                emit(
+                  core,
+                  {:stream_tell, stream.owner, core.conn, id, {:closed, :disconnected}}
+                ),
+              else: core
+
+          core
+          |> emit({:kill_stream_handler, core.conn, id})
+          |> remove(id, stream, :disconnected)
+        end,
+        core,
+        Streams.all(core.streams)
+      )
+
+    %{core | streams: Streams.new(core.role, core.streams.limit, core.streams.window)}
+  end
+
   # ---- the life of a connection ----
 
   defp dial(core), do: emit(%{core | dialing: true}, :dial)
@@ -1384,6 +2189,7 @@ defmodule Tether.Peer.Core do
         due: :queue.new(),
         handed: 0,
         bodiless: %{},
+        streams: Streams.new(core.role, core.streams.limit, core.streams.window),
         refusals: 0,
         failures: 0,
         warned: nil,
@@ -1417,11 +2223,19 @@ defmodule Tether.Peer.Core do
   defp lasting({:refused, :wrong_protocol}, core),
     do: {:wrong_protocol, "the server does not speak the protocol #{inspect(core.name)}"}
 
-  defp lasting({:refused, :not_allowed}, _core),
+  # Said of how this side was configured: a side with no secret proves
+  # nothing in the handshake, so it is not told to check one.
+  defp lasting({:refused, :not_allowed}, %{secret: true}),
     do:
       {:not_allowed,
        "the server did not accept this side's proof, or its authenticate: refused " <>
-         "this side's hello. Check the secret, and what the server expects"}
+         "this side's hello. Check the secret, and what the server's authenticate: expects"}
+
+  defp lasting({:refused, :not_allowed}, _core),
+    do:
+      {:not_allowed,
+       "the server's authenticate: refused this side's hello, or the server expects a " <>
+         "secret: and this side has none. Check what the server expects"}
 
   defp lasting({:refused, :not_a_term}, _core),
     do:
@@ -1459,6 +2273,7 @@ defmodule Tether.Peer.Core do
     core = if core.writer and not writer, do: emit(core, :kill_writer), else: core
     core = stop_handlers(core)
     core = interrupt(core)
+    core = end_streams(core)
 
     # A client told it was replaced backs off: another run holds its
     # identity now, and fighting it back would only swap them forever.
@@ -1585,6 +2400,7 @@ defmodule Tether.Peer.Core do
         else: core
 
     core = interrupt(core)
+    core = end_streams(core)
 
     core =
       if core.status == :up do

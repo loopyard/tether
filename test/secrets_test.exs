@@ -248,7 +248,7 @@ defmodule Tether.SecretsTest do
         )
 
       {:ok, s} = :gen_tcp.accept(fake, 2_000)
-      {:ok, {:hello, <<5::32>>, _, versions, <<1_048_576::32>>, _}} = Wire.recv_term(s)
+      {:ok, {:hello, <<5::32, 6::32>>, _, versions, <<1_048_576::32>>, _}} = Wire.recv_term(s)
 
       welcome =
         {:welcome, 5, <<5::32>>, 1, versions, <<1_048_576::32>>, :erlang.term_to_binary(%{}),
@@ -727,6 +727,75 @@ defmodule Tether.SecretsTest do
         refute log =~ @secret, "logged for #{inspect(opts)}:\n#{log}"
         refute inspect(result, limit: :infinity, printable_limit: :infinity) =~ @secret
       end
+    end
+  end
+
+  # #96: `socket:` can hold a key, given in memory (`key:`, `password:`).
+  # A malformed list once raised a FunctionClauseError whose report
+  # printed every option, and `:ssl` names an option it refuses with its
+  # value, which went to the log and to `dial_error`.
+  describe "a key given in socket:" do
+    @key {:ECPrivateKey, "KEYMATERIAL-" <> String.duplicate("k", 40)}
+
+    defp printed(term), do: inspect(term, limit: :infinity, printable_limit: :infinity)
+
+    test "is in no error, exception or crash report when socket: is malformed" do
+      Process.flag(:trap_exit, true)
+
+      for socket <- [
+            [:inet6, "not an option", {:key, @key}],
+            [{:key, @key}, {1, 2}],
+            [{:key, @key} | :improper],
+            {:key, @key}
+          ] do
+        opts = listener(transport: :tls, secret: @secret, socket: socket)
+
+        log =
+          capture_log(fn ->
+            raised = assert_raise ArgumentError, fn -> Tether.listen(opts) end
+            refute Exception.message(raised) =~ "KEYMATERIAL"
+
+            # A client refuses it as a listener does.
+            client = client(1, transport: :tls, secret: @secret, socket: socket)
+            raised = assert_raise ArgumentError, fn -> Tether.connect(client) end
+            refute Exception.message(raised) =~ "KEYMATERIAL"
+            send(self(), {:result, raised})
+            Process.sleep(50)
+          end)
+
+        assert_received {:result, result}
+        refute printed(result) =~ "KEYMATERIAL"
+        refute log =~ "KEYMATERIAL", "logged:\n#{log}"
+      end
+    end
+
+    test "is in no log line, dial_error or status when the link refuses it" do
+      {:ok, listener} = Tether.listen(listener(transport: :tls, secret: @secret, ip: "127.0.0.1"))
+      on_exit(fn -> Tether.stop(listener) end)
+
+      log =
+        capture_log([level: :debug], fn ->
+          {:ok, c} =
+            Tether.connect(
+              client(Tether.address(listener),
+                transport: :tls,
+                secret: @secret,
+                socket: [verify: {:bogus, @key}, key: @key],
+                backoff_ms: {20, 50}
+              )
+            )
+
+          on_exit(fn -> Tether.stop(c) end)
+          assert eventually(fn -> Tether.Test.Peers.info(c).dial_error != nil end)
+          info = Tether.Test.Peers.info(c)
+          assert {:options, :verify} = info.dial_error
+          send(self(), {:status, :sys.get_status(c), info})
+        end)
+
+      assert_received {:status, status, info}
+      refute printed(status) =~ "KEYMATERIAL"
+      refute printed(info) =~ "KEYMATERIAL"
+      refute log =~ "KEYMATERIAL", "logged:\n#{log}"
     end
   end
 end

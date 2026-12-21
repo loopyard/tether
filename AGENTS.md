@@ -91,8 +91,17 @@ These came out of the audit. Each one fixed a real bug or a real surprise.
 - **Rotation is never an outage.** Secrets are a list, so new and old
   overlap. Certificates renew over the connection they already have. A
   change that would strand a running machine is the wrong change.
-- **No compatibility shims yet.** There are no outside users. An old wire
-  form is removed, not kept alongside the new one.
+- **Every change to the wire is a new revision.** Any change to the bytes
+  on the wire, the handshake's or a frame's after it, gets the next
+  handshake revision, however small, and a build keeps speaking the
+  revision before it for at least one release, so a peer that has not
+  been upgraded yet still connects and is told what it needs to know.
+  Each revision's frames are pinned in `test/revisions/N.txt` by
+  `test/revisions_test.exs`; a file that exists is never edited. Once
+  (#95) the wire changed under the same number, and a peer in the field
+  could no longer finish a handshake or be told why. Inside a revision
+  there are no compatibility shims: an old form is removed, not kept
+  alongside the new one.
 
 ## Reviews
 

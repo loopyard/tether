@@ -33,7 +33,8 @@ defmodule Tether.LayersTest do
     Tether.Listener.Addresses,
     Tether.Listener.Registry,
     Tether.Outbox,
-    Tether.Running
+    Tether.Running,
+    Tether.Streams
   ]
 
   @core [Tether.Peer.Core]
@@ -44,6 +45,7 @@ defmodule Tether.LayersTest do
     Tether.Casts,
     Tether.Outbox,
     Tether.Running,
+    Tether.Streams,
     Tether.Codec
   ]
 
@@ -78,6 +80,10 @@ defmodule Tether.LayersTest do
     Tether.Peer.Inbox,
     Tether.Peer.Supervisor,
     Tether.Peer.Writer,
+    Tether.Stream,
+    Tether.Stream.Error,
+    Enumerable.Tether.Stream,
+    Collectable.Tether.Stream,
     Tether.Telemetry,
     Tether.Watch
   ]

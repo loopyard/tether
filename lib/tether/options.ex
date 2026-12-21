@@ -324,6 +324,28 @@ defmodule Tether.Options do
           "past it is closed as `:overloaded`, its client given its casts back. " <>
           "At least `max_frame_bytes:`"
     },
+    max_streams: %{
+      side: :both,
+      check: {:count, 1, :none},
+      default: 32,
+      limit: true,
+      group: "Limits",
+      doc:
+        "streams open on a connection at once, opened by either side; past it this side's " <>
+          "`Tether.Stream.open/3` is `{:error, :busy}`, and the other side's is refused `:busy`"
+    },
+    stream_window_bytes: %{
+      side: :both,
+      check: {:count, 1, 0x7FFFFFFF},
+      default: @mb,
+      default_text: "1 MB",
+      limit: true,
+      group: "Limits",
+      doc:
+        "bytes of each stream this side holds unread; the other side sends no more until " <>
+          "they are read. On a listener, each stream a client opens holds its window of " <>
+          "`max_listener_bytes:` while it is open"
+    },
     max_frame_bytes: %{
       side: :both,
       check: {:count, 1, @max_frame},
@@ -450,15 +472,19 @@ defmodule Tether.Options do
     # ---- set by Tether itself, on the peers a listener starts ----
     role: %{side: :both, check: :any, default: :client, internal: true, doc: ""},
     listener: %{side: :both, check: :any, default: nil, internal: true, doc: ""},
-    budget: %{side: :both, check: :any, default: nil, internal: true, doc: ""}
+    budget: %{side: :both, check: :any, default: nil, internal: true, doc: ""},
+    # The handshake revisions to speak, in place of this build's own: for
+    # tests, to be a build from before a revision.
+    revisions: %{side: :both, check: :any, default: nil, internal: true, doc: ""}
   ]
 
   @keys Keyword.keys(@schema)
   @public for {key, spec} <- @schema, !spec[:internal], do: key
   @specs Map.new(@schema)
 
-  # `inspect/1` of it never shows a secret or a key.
-  @derive {Inspect, except: [:secret, :identity]}
+  # `inspect/1` of it never shows a secret or a key, nor what `socket:`
+  # holds, which can be a key too.
+  @derive {Inspect, except: [:secret, :identity, :socket]}
   defstruct @keys ++ [link: []]
 
   @typedoc """
@@ -810,12 +836,13 @@ defmodule Tether.Options do
       do: raise(ArgumentError, "#{key}: must be a module, got #{inspect(value)}")
 
     unless value == nil or function_exported?(value, :handle_call, 2) or
-             function_exported?(value, :handle_cast, 2),
+             function_exported?(value, :handle_cast, 2) or
+             function_exported?(value, :handle_stream, 2),
            do:
              raise(
                ArgumentError,
-               "#{key}: #{inspect(value)} has neither handle_call/2 nor handle_cast/2 " <>
-                 "(see Tether.Handler)"
+               "#{key}: #{inspect(value)} has none of handle_call/2, handle_cast/2 and " <>
+                 "handle_stream/2 (see Tether.Handler)"
              )
   end
 
@@ -823,8 +850,27 @@ defmodule Tether.Options do
     unless is_map(value), do: bad!(key, value, "a map")
   end
 
+  # Socket options can hold key material (`key:`, `password:`), so what
+  # is wrong is said by place and kind, never by value: a list printed in
+  # an error is a list printed in a crash report.
   defp check!(key, :keyword, value) do
-    unless is_list(value), do: raise(ArgumentError, "#{key}: must be a list of socket options")
+    what = "a list of socket options, each {key, value} with an atom key, or an atom"
+
+    unless is_list(value) and List.improper?(value) == false,
+      do: raise(ArgumentError, "#{key}: must be #{what}, got a #{kind(value)}")
+
+    value
+    |> Enum.with_index(1)
+    |> Enum.each(fn
+      {{option, _value}, _at} when is_atom(option) ->
+        :ok
+
+      {option, _at} when is_atom(option) ->
+        :ok
+
+      {other, at} ->
+        raise ArgumentError, "#{key}: must be #{what}; item #{at} is a #{kind(other)}"
+    end)
   end
 
   defp check!(key, :boolean, value) do

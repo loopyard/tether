@@ -174,6 +174,28 @@ Calls and casts are at-most-once. `Tether.call/3` waits five seconds by default,
 
 If the link drops, watchers get `{:tether, ref, {:unacknowledged, casts}}` before `:down` when casts are outstanding. A lost acknowledgement can put a price change in that list even if the shop applied it.
 
+## Bytes that don't fit in a message
+
+At closing time the shop sends headquarters the day's sales, a file too big for one message. It opens a stream on the connection it already has: ordered bytes both ways, over the same TLS session and identity as its calls.
+
+```elixir
+# At headquarters, in the handler
+def handle_stream({:upload, name}, peer) when is_binary(name) do
+  path = Path.join(["uploads", peer.id, Path.basename(name)])
+  {:accept, fn stream -> Enum.into(stream, File.stream!(path)) end}
+end
+```
+
+```elixir
+# In the shop
+{:ok, stream} = Tether.Stream.open(hq, {:upload, "sales.csv"})
+File.stream!("sales.csv", 65_536) |> Enum.into(stream)
+:ok = Tether.Stream.close(stream)
+:eof = Tether.Stream.recv(stream)
+```
+
+The last line returns once headquarters has written the whole file and its handler has returned. Neither side holds more than 1 MB of a stream unread, and a fast sender waits for a slow reader. A stream ends with its connection and is not resumed. [Streams](docs/streams.md) covers forwarding a TCP port, resets and limits.
+
 ## Calling from Erlang
 
 Use `-behaviour(tether).` and return the reply directly from `handle_call/2`. The [Erlang example](https://github.com/loopyard/tether/blob/main/examples/tether_ping.erl) starts both ends under an OTP supervisor with `tether:listener_child_spec/1` and `tether:client_child_spec/1`.
@@ -200,11 +222,11 @@ Use distributed Erlang inside a cluster you control. Connected nodes can run cod
 
 - **Ordering.** Casts run one at a time per connection. A call can overtake an earlier cast. Wait for `Tether.sync/2` first if the order matters. Tether never replays casts after a disconnect.
 - **Trust.** TLS 1.3 is the default. A shared secret proves membership in the group. Any shop with that secret can claim another shop's name. Use [individual certificates](docs/operations.md) when identity matters. Validate the hello (what a shop says about itself when it connects), messages and replies.
-- **Size.** Each end holds a whole message in memory. A message is 1 MB at most by default. For files, send a URL or use a separate socket. See [limits and backpressure](docs/limits.md).
+- **Size.** Each end holds a whole message in memory. A message is 1 MB at most by default. For files, open a [stream](#bytes-that-dont-fit-in-a-message). See [limits and backpressure](docs/limits.md).
 - **Upgrades.** Peers choose their highest common protocol version. Add a clause for a new message. [Add a version](docs/evolving.md) when an existing message changes meaning.
 
 ## In production
 
 [Loopyard](https://loopyard.ai) runs Tether between its relays and loopyard.ai. This is 0.1.0, the first release. `Tether.Authority` is experimental, and nobody outside the project has reviewed the security design.
 
-[Build a protocol](docs/guide.md) · [Operate a listener](docs/operations.md) · [Security](docs/security.md) · [Delivery guarantees](docs/spec.md) · [Tests and proofs](docs/testing.md) · [Alternatives](docs/why.md) · [Changelog](CHANGELOG.md)
+[Build a protocol](docs/guide.md) · [Operate a listener](docs/operations.md) · [Security](docs/security.md) · [Delivery guarantees](docs/spec.md) · [Streams](docs/streams.md) · [Tests and proofs](docs/testing.md) · [Alternatives](docs/why.md) · [Changelog](CHANGELOG.md)

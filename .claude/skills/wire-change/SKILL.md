@@ -18,7 +18,12 @@ Everything in this list moves together, in one change:
 2. `docs/spec.md`, which is the wire written down. The spec and the code
    are checked against each other by tests; a frame in one and not the
    other is a bug.
-3. The revision number, when an old peer could misread the new form.
+3. The revision number: every change to bytes on the wire is the next
+   revision, and the build keeps speaking the one before it for at
+   least one release (`@revisions` in `lib/tether/handshake.ex`). Write
+   the new revision's frames down once, `WRITE_REVISION=N mix test
+   test/revisions_test.exs`, read the file, and never edit one that
+   exists: `test/revisions_test.exs` fails when a revision's frames move.
 4. `test/support/wire.ex`, the hand-written peer the hostile tests use.
 5. The handshake model in `formal/handshake/`, when the handshake changed,
    and its vectors: `WRITE_HANDSHAKE_VECTORS=1 mix test
@@ -33,8 +38,10 @@ Three rules for the handshake itself:
 - **Anything the two sides agree on goes into the transcript.** A value
   negotiated outside the proof (a window, a revision) can be changed by
   someone in the middle without either side noticing.
-- **Remove the old form.** There are no outside users yet, so a legacy
-  tuple shape accepted "for now" is only a second path to get wrong.
+- **A new form is a new revision, and the old one stays its own.** A
+  peer that has not been upgraded speaks the revision before, and must
+  still connect (#95). Within one revision there is one form: no shape
+  accepted "for now" beside another.
 - **A check on a list checks every element.** `nil` inside a list of
   secrets once counted as "no secret" and switched authentication off.
 - **The wire's own names are pinned.** The proofs' label prefix
