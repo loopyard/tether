@@ -47,6 +47,9 @@ defmodule Tether.Peer.Core do
   #   * `{:link_down, reason}`: the link closed or failed.
   #   * `{:send_failed, reason}`, `:outbox_over`, `{:written, bytes, now}`,
   #     `{:writer_exit, reason}`: from and about the writer.
+  #   * `:mark`: the writer has written bulk, and wants to know when it
+  #     has arrived: a ping goes after it (`Tether.Pace`), and the writer
+  #     is told so first (`:marked`).
   #   * `:replaced`, `{:replaced_proof, frame}`, `{:replaced_verified,
   #     boolean}`: another connection took this one's identity (the proof
   #     is made and checked by the peer: it needs the secret).
@@ -90,7 +93,9 @@ defmodule Tether.Peer.Core do
   #
   # `{:send, envelope, bytes}`, `{:send_parts, envelope, bytes, message}`
   # (the frame that says a message is coming in parts, and the message,
-  # for the writer to send in parts after it), `:outbox_over`,
+  # for the writer to send in parts after it), `:outbox_over`, `{:landed, heard}`
+  # (the oldest `:mark` not yet answered is, `heard` bytes having come
+  # since its ping), `:marked` (what is sent next is that ping),
   # `{:reply, from, answer}`,
   # `{:start_timer, tag, ms}`, `{:cancel_timer, tag}`,
   # `{:monitor, tag, pid}`, `{:demonitor, tag}`,
@@ -322,6 +327,9 @@ defmodule Tether.Peer.Core do
       rtt: nil,
       unanswered: 0,
       answered_at: nil,
+      # What each ping not yet answered was for, oldest first: a :beat, or
+      # a :mark of the writer's, with the bytes that had come by then.
+      pings: :queue.new(),
       rand: config.rand,
       out: []
     }
@@ -605,6 +613,13 @@ defmodule Tether.Peer.Core do
     do: pump(%{core | outbox: Outbox.written(outbox, bytes)}, now)
 
   defp on({:written, _bytes, _now}, core), do: core
+
+  # The ping is made here, after the bulk is written: it says how many
+  # casts were sent before it.
+  defp on(:mark, %{writer: true, status: :up} = core),
+    do: core |> emit(:marked) |> ping({:mark, core.bytes_in})
+
+  defp on(:mark, core), do: core
 
   # What this side must send (answers, acknowledgements, heartbeats) has
   # piled up past twice `max_send_queue:`: the other side asks and does
@@ -1025,7 +1040,7 @@ defmodule Tether.Peer.Core do
 
       true ->
         core =
-          %{beat(core, :ping) | pinged_at: now, unanswered: core.unanswered + 1} |> stats(now)
+          %{ping(core, :beat) | pinged_at: now, unanswered: core.unanswered + 1} |> stats(now)
 
         # Up for a whole heartbeat: the backoff starts again from the
         # bottom (Tether.Backoff.reset?/3). Counted from when it came
@@ -1550,7 +1565,8 @@ defmodule Tether.Peer.Core do
   end
 
   # The next bytes of the oldest message still coming in parts. Tether
-  # sends 65,536 at a time; any number from 1 to what is left is taken.
+  # sends at most 65,536 at a time, and fewer on a slow link; any number
+  # from 1 to what is left is taken.
   defp arrived({:part, bytes}, core, _size) when is_binary(bytes) and byte_size(bytes) > 0 do
     case :queue.out(core.parts) do
       {{:value, {what, need, got}}, rest} when byte_size(bytes) < need ->
@@ -2243,7 +2259,8 @@ defmodule Tether.Peer.Core do
         pinged_at: nil,
         rtt: nil,
         unanswered: 0,
-        answered_at: nil
+        answered_at: nil,
+        pings: :queue.new()
     }
     |> here()
     |> tell(:up)
@@ -2679,21 +2696,37 @@ defmodule Tether.Peer.Core do
     message
   end
 
-  # A pong: the other side has answered the last ping. Pongs answer pings
-  # one for one, and a ping goes only every heartbeat, so this one is the
-  # answer to it; how long it took is the round trip, the time queued
-  # behind other frames, each way, included. A pong answers the oldest
-  # ping not yet answered; one for no ping is nothing.
-  defp ponged(%{unanswered: 0} = core), do: core
-
+  # A pong answers the oldest ping not yet answered: they come one for
+  # one, in order. One for no ping is nothing. A heartbeat's says the
+  # round trip, the time queued behind other frames, each way, included; a
+  # mark's is for the writer.
   defp ponged(core) do
-    core = %{core | unanswered: core.unanswered - 1, answered_at: core.last_heard}
+    case :queue.out(core.pings) do
+      {:empty, _} ->
+        core
 
-    case core.pinged_at do
-      nil -> core
-      at -> %{core | rtt: core.last_heard - at, pinged_at: nil}
+      {{:value, {:mark, bytes_in}}, pings} ->
+        emit(
+          %{core | pings: pings, answered_at: core.last_heard},
+          {:landed, core.bytes_in - bytes_in}
+        )
+
+      {{:value, :beat}, pings} ->
+        core = %{
+          core
+          | pings: pings,
+            unanswered: core.unanswered - 1,
+            answered_at: core.last_heard
+        }
+
+        case core.pinged_at do
+          nil -> core
+          at -> %{core | rtt: core.last_heard - at, pinged_at: nil}
+        end
     end
   end
+
+  defp ping(core, what), do: beat(%{core | pings: :queue.in(what, core.pings)}, :ping)
 
   # On each heartbeat of a connection that is up: what it holds now.
   defp stats(core, now), do: telemetry(core, :stats, [info(core, now)])

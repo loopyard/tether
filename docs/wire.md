@@ -567,7 +567,7 @@ message is at most one part of it, never the whole:
 
 ```text
 {:cast, 7, 6000000}         cast 7's message is 6,000,000 bytes, in parts
-{:part, bytes}              its first 65,536 bytes
+{:part, bytes}              its first bytes, 65,536 here
 {:ack, 12}                  any other frame can come between two parts
 {:call, 41, message, 5000}  a small call, whole: run as soon as it comes
 {:part, bytes}              the next 65,536 bytes of cast 7's message
@@ -602,8 +602,9 @@ What holds:
   each way. A sender with 64 under way holds the next, and every frame
   after it, until one is whole.
 - **A part is 1 byte or more, and no more than the message still
-  needs.** Tether sends 65,536 bytes a part, and a message of 65,536
-  bytes or less whole; a receiver takes a message whole at any size up
+  needs.** Tether sends at most 65,536 bytes a part, and
+  as few as 2,048 on a slow link, and a message of 65,536 bytes or
+  less whole; a receiver takes a message whole at any size up
   to its `max_frame`, and parts of any size.
 
 A call or a cast in parts that is refused (`:busy`, `:refused`, no
@@ -724,6 +725,14 @@ closes as `:gap`; and takes `handled` as an acknowledgement. Any frame
 counts as hearing from the other side; nothing heard for `dead_after_ms`
 (45 s), checked at each heartbeat, closes the connection. A peer in
 another language that answers every ping stays up.
+
+A side may send pings between heartbeats too, and every one is
+answered, in the order they came and without waiting for a heartbeat.
+Tether sends one before the first bytes of a stream or of a message in
+parts on a connection, and others among them, and holds back more of
+those bytes until a pong says enough have been read. A peer that answers
+none is sent none of them for `send_timeout`, and then all of them, as
+fast as the connection takes them.
 
 ### `:replaced` sends a client away, under proof
 
@@ -900,8 +909,9 @@ first cast on the connection:
 ```
 
 It counts 100,016 bytes against the byte window, its frame's 16 and its
-message's 100,000. Two parts follow, of 65,536 bytes and of 34,464. A
-part of the three bytes `01 02 03`:
+message's 100,000. Its parts follow, here two,
+of 65,536 bytes and of 34,464; Tether sends smaller ones on a slow
+link. A part of the three bytes `01 02 03`:
 
 ```text
 83 68 02

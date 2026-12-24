@@ -33,6 +33,7 @@ defmodule Tether.LayersTest do
     Tether.Listener.Addresses,
     Tether.Listener.Registry,
     Tether.Outbox,
+    Tether.Pace,
     Tether.Running,
     Tether.Streams
   ]

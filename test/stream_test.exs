@@ -103,6 +103,37 @@ defmodule Tether.StreamTest.Messages do
   def handle_call(:ping, _peer), do: :pong
 end
 
+# Before the tests that use it: they may start as soon as they are compiled.
+defmodule Tether.StreamTest.Forward do
+  @moduledoc false
+  # docs/streams.md, "Forward a TCP connection", as written there.
+
+  def forward(socket, peer, port) do
+    {:ok, stream} = Tether.Stream.open(peer, {:tcp, port})
+    both(socket, stream)
+  end
+
+  # Socket to stream in a task, stream to socket here; the owner returns
+  # once both directions are done.
+  def both(socket, stream) do
+    sending = Task.async(fn -> pump(socket, stream) end)
+    Enum.each(stream, &:gen_tcp.send(socket, &1))
+    :gen_tcp.shutdown(socket, :write)
+    Task.await(sending, :infinity)
+  end
+
+  defp pump(socket, stream) do
+    case :gen_tcp.recv(socket, 0) do
+      {:ok, bytes} ->
+        :ok = Tether.Stream.send(stream, bytes)
+        pump(socket, stream)
+
+      {:error, _closed} ->
+        Tether.Stream.close(stream)
+    end
+  end
+end
+
 defmodule Tether.StreamTest do
   @moduledoc """
   Streams over a real connection (docs/streams.md): ordered bytes both
@@ -833,36 +864,6 @@ defmodule Tether.StreamTest do
                      5_000
 
       assert is_integer(duration)
-    end
-  end
-end
-
-defmodule Tether.StreamTest.Forward do
-  @moduledoc false
-  # docs/streams.md, "Forward a TCP connection", as written there.
-
-  def forward(socket, peer, port) do
-    {:ok, stream} = Tether.Stream.open(peer, {:tcp, port})
-    both(socket, stream)
-  end
-
-  # Socket to stream in a task, stream to socket here; the owner returns
-  # once both directions are done.
-  def both(socket, stream) do
-    sending = Task.async(fn -> pump(socket, stream) end)
-    Enum.each(stream, &:gen_tcp.send(socket, &1))
-    :gen_tcp.shutdown(socket, :write)
-    Task.await(sending, :infinity)
-  end
-
-  defp pump(socket, stream) do
-    case :gen_tcp.recv(socket, 0) do
-      {:ok, bytes} ->
-        :ok = Tether.Stream.send(stream, bytes)
-        pump(socket, stream)
-
-      {:error, _closed} ->
-        Tether.Stream.close(stream)
     end
   end
 end

@@ -623,9 +623,15 @@ defmodule Tether.CallTest do
 
     defp parts(_s, 0), do: <<>>
 
+    # Every ping is answered, or the rest of the parts would not come.
     defp parts(s, n) do
-      case answer(s) do
-        {:ok, {:part, part}} when byte_size(part) <= n -> part <> parts(s, n - byte_size(part))
+      case Wire.recv_term(s, 2_000) do
+        {:ok, {:part, part}} when byte_size(part) <= n ->
+          part <> parts(s, n - byte_size(part))
+
+        {:ok, {:ping, 0, 0}} ->
+          :ok = Wire.send_term(s, Wire.beat(:pong))
+          parts(s, n)
       end
     end
   end

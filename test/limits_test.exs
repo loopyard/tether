@@ -646,25 +646,53 @@ defmodule Tether.LimitsTest do
       # held); the rest were told :busy, not queued.
       assert results == List.duplicate(:ok, 4) ++ List.duplicate({:error, :busy}, 3)
 
-      # A cast that fills what room is left goes too; then a call is
-      # :busy as well.
+      # Casts that fill what room is left go too; then a call is :busy as
+      # well. Little is left if only the frame that says the first is
+      # coming has gone, its parts waiting for a ping to be answered.
       overhead = frame - 1_500_000
-      assert :ok = Tether.cast(c, blob(frame - held - overhead))
+      room = frame - held - overhead
+      if room >= 0, do: assert(:ok = Tether.cast(c, blob(room)))
       assert {:error, :busy} = Tether.call(c, :quick, 1_000)
 
       # Still answering while its writer waits on the socket.
       {ms, info} = timed(fn -> Peers.info(c) end)
       assert ms < 500 and info.status == :up
-      assert info.send_queue == 5 * frame
-      assert info.unacknowledged == 6
+      taken = if room >= 0, do: 6, else: 5
+      assert info.send_queue == if(room >= 0, do: 5 * frame, else: held + 4 * frame)
+      assert info.unacknowledged == taken
       :erlang.resume_process(writer)
 
       # The writer can't finish within send_timeout: the connection ends,
       # and every cast taken is handed back, as when a peer wrote itself.
       assert_receive {:tether, ^ref, {:unacknowledged, back}}, 5_000
-      assert length(back) == 6
+      assert length(back) == taken
       assert_receive {:tether, ^ref, :down}, 1_000
     end
+  end
+
+  test "a peer that stops answering ends the connection within twice send_timeout" do
+    # Bulk waits send_timeout for an answer, and then goes without one:
+    # the socket, which nothing is read from, is what ends the connection.
+    c =
+      connect(deaf_server(),
+        protocol: "limits-frame",
+        handler: nil,
+        hello: %{id: "c"},
+        socket: [sndbuf: 8_192],
+        send_timeout: 1_000,
+        heartbeat_ms: 60_000,
+        dead_after_ms: 120_000
+      )
+
+    ref = Tether.watch(c)
+    assert_receive {:tether, ^ref, :up}
+    assert_receive {:deaf, _socket}, 2_000
+
+    for _ <- 1..60, do: assert(:ok = Tether.cast(c, blob(50_000)))
+    assert :ok = Tether.cast(c, blob(500_000))
+
+    {ms, _} = timed(fn -> assert_receive {:tether, ^ref, :down}, 20_000 end)
+    assert ms < 6_000
   end
 
   # A server by hand that finishes the handshake and then reads nothing.
