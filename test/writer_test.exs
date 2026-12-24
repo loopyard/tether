@@ -289,6 +289,21 @@ defmodule Tether.WriterTest do
       assert written(messages, w) == byte_size(head) + 60_000 + Enum.sum(others)
     end
 
+    test "a stream's end or reset waits for its bytes, and for no answer of its own", %{writer: w} do
+      done = :erlang.term_to_binary({:end, 1})
+      Writer.stream(w, 1, done, byte_size(done))
+      assert [{:end, 1}] = frames(wrote(quiet(w)))
+
+      bytes = :crypto.strong_rand_bytes(10)
+      head = Tether.Peer.Core.bytes_head(3, 10)
+      Writer.stream(w, 3, [head, bytes], byte_size(head) + 10)
+      last = :erlang.term_to_binary({:end, 3})
+      Writer.stream(w, 3, last, byte_size(last))
+      assert [{:end, 1}] = frames(wrote(quiet(w)))
+      frames = frames(wrote(learned(w)))
+      assert [{:bytes, 3, ^bytes}, {:end, 3}] = Enum.take(frames, -2)
+    end
+
     test "so do the parts of a message", %{writer: w} do
       body = :crypto.strong_rand_bytes(300_000)
       Writer.parts(w, :erlang.term_to_binary({:cast, 1, 300_000}), body)

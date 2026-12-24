@@ -289,6 +289,12 @@ defmodule Tether.Peer.Writer do
     end
   end
 
+  # An end or a reset with nothing of its stream left before it: no bulk,
+  # so it waits for no answer. (Bytes come with their head apart.)
+  defp take({:stream, id, data, _size}, state, _batch?)
+       when is_binary(data) and not is_map_key(state.lanes, id),
+       do: write_frame(state, data)
+
   # In its stream's lane, after what is there.
   defp take({:stream, id, data, size}, state, _batch?) do
     case state.lanes do
