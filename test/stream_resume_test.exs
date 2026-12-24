@@ -842,6 +842,8 @@ defmodule Tether.StreamResumeTest do
 
     defp until(socket, wanted) do
       {:ok, frame} = Wire.recv_term(socket, @wait)
+      # Every ping is answered, or a stream's bytes would wait for it.
+      if match?({:ping, _, _}, frame), do: Wire.send_term(socket, Wire.beat(:pong))
       if wanted.(frame), do: frame, else: until(socket, wanted)
     end
 
