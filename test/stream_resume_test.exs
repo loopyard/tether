@@ -1060,6 +1060,25 @@ defmodule Tether.StreamResumeTest do
       assert eventually(fn -> :sys.get_state(keepers).legs == %{} end)
     end
 
+    test "a leg asked of a stream just as it ends broken is never told it all arrived" do
+      {port, keepers} = listener()
+      socket = raw(port)
+      keep(socket, 1, 1)
+      assert {:accept, 1, _} = answered(socket, 1)
+      pid = keeper(keepers)
+      :gen_tcp.close(socket)
+      socket = raw(port)
+      :ok = :sys.suspend(pid)
+      # Bytes it was never sent: that ends the stream, with the next leg
+      # already asked for.
+      Wire.send_term(socket, {:resume, 1, @mb, <<1::128>>, hello(9, 0)})
+      resume(socket, 3, 1)
+      assert eventually(fn -> map_size(:sys.get_state(keepers).legs) == 2 end)
+      :ok = :sys.resume(pid)
+      assert refused(answered(socket, 1)) == :gone
+      assert refused(answered(socket, 3)) == :gone
+    end
+
     test "a leg whose keeper dies before it answers is refused, whatever it was" do
       {port, keepers} = listener()
       socket = raw(port)

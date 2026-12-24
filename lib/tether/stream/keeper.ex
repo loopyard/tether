@@ -245,12 +245,13 @@ defmodule Tether.Stream.Keeper do
   # the peer the same id proved itself to.
   def handle_cast({:resume, %{hello: hello} = asked}, state) do
     cond do
-      state.over ->
-        decided(state, asked, {:refuse, Codec.encode(:done)})
-        {:noreply, state}
-
+      # First: one that ended broken is over too, and did not all arrive.
       state.ended != nil or state.deciding ->
         decided(state, asked, {:refuse, Codec.encode(:gone)})
+        {:noreply, state}
+
+      state.over ->
+        decided(state, asked, {:refuse, Codec.encode(:done)})
         {:noreply, state}
 
       # From a connection that has ended, heard after the next one's; or a
