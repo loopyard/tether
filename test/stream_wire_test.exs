@@ -280,15 +280,14 @@ defmodule Tether.StreamWireTest do
         :ok = keep(s, 1, :hold)
         assert {:ok, {:accept, 1, _}} = until(s, &match?({:accept, 1, _}, &1))
 
-        # The leg's own window is the server's, so in parts.
-        for <<part::binary-size(1) <- binary_part(bad, 0, min(byte_size(bad), 5))>>,
-          do: :ok = Wire.send_term(s, {:bytes, 1, part})
+        # The leg has the server's window too, 1,000 bytes: more goes once
+        # there is credit for it.
+        {first, rest} = split(bad, 600)
+        :ok = Wire.send_term(s, {:bytes, 1, first})
 
-        rest = binary_part(bad, min(byte_size(bad), 5), max(byte_size(bad) - 5, 0))
-
-        for part <- parts(rest, 400) do
-          :ok = Wire.send_term(s, {:bytes, 1, part})
-          Process.sleep(20)
+        if rest != "" do
+          assert {:ok, {:credit, 1, _}} = until(s, &match?({:credit, 1, _}, &1))
+          :ok = Wire.send_term(s, {:bytes, 1, rest})
         end
 
         assert {:ok, {:reset, 1, _}} = ended(s, 1), "#{inspect(bad, limit: 12)} was taken"
@@ -353,12 +352,10 @@ defmodule Tether.StreamWireTest do
       end
     end
 
-    defp parts("", _), do: []
-    defp parts(bytes, n) when byte_size(bytes) <= n, do: [bytes]
-
-    defp parts(bytes, n) do
-      <<part::binary-size(^n), rest::binary>> = bytes
-      [part | parts(rest, n)]
+    defp split(bytes, n) do
+      n = min(n, byte_size(bytes))
+      <<first::binary-size(^n), rest::binary>> = bytes
+      {first, rest}
     end
   end
 

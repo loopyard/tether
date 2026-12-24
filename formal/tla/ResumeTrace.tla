@@ -23,6 +23,9 @@ TraceNext ==
   \/ Do(Close,    [a |-> "Close"])
   \/ Do(Refused,  [a |-> "Refused"])
   \/ Rarely(Cut,  [a |-> "Cut"])
+  \* More often as a leg opens, so that some hellos come late.
+  \/ leg = "asked" /\ RandomElement(1..5) = 1 /\ Do(Cut, [a |-> "Cut"])
+  \/ \E h \in late : Do(Late(h), [a |-> "Late", n |-> h.n])
   \/ \E s \in Sides :
        \/ Do(Offer(s),     [a |-> "Offer", side |-> s])
        \/ Do(Finish(s),    [a |-> "Finish", side |-> s])

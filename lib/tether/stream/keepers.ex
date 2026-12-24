@@ -57,9 +57,9 @@ defmodule Tether.Stream.Keepers do
   def cancelled(keepers, peer, conn, id),
     do: GenServer.cast(keepers, {:cancelled, peer, conn, id})
 
-  @doc "A connection to `scope` is up."
-  @spec up(GenServer.server(), term(), pid(), integer()) :: :ok
-  def up(keepers, scope, peer, conn), do: GenServer.cast(keepers, {:up, scope, peer, conn})
+  @doc "A connection to `scope` is up: of two, the one with the greater `at` is the newer."
+  @spec up(GenServer.server(), term(), pid(), {integer(), integer()}) :: :ok
+  def up(keepers, scope, peer, at), do: GenServer.cast(keepers, {:up, scope, peer, at})
 
   @doc "A keeper's stream is over: the other side is told so if it asks."
   @spec over(pid(), pid()) :: :ok
@@ -140,9 +140,9 @@ defmodule Tether.Stream.Keepers do
     {:noreply, state}
   end
 
-  def handle_cast({:up, scope, peer, conn}, state) do
+  def handle_cast({:up, scope, peer, at}, state) do
     for {pid, %{side: :opened, scope: ^scope}} <- state.keepers,
-        do: GenServer.cast(pid, {:up, peer, conn})
+        do: GenServer.cast(pid, {:up, peer, at})
 
     {:noreply, state}
   end

@@ -21,7 +21,9 @@ defmodule Tether.Conformance.Resume do
       "a" => impl.new(constants["WinA"], 1_000)
     }
 
-    acc = %{r: new, net: %{"o" => "", "a" => ""}}
+    # `newest`: the leg `a` had last. `late`: the hellos of legs cut
+    # before `a` read them.
+    acc = %{r: new, net: %{"o" => "", "a" => ""}, newest: 0, late: %{}}
 
     walk(trace, acc, fn action, before, now, acc ->
       with {:ok, acc} <- act(impl, action, before, now, acc), do: check(now, acc)
@@ -37,8 +39,9 @@ defmodule Tether.Conformance.Resume do
     {:ok, acc |> put("o", r) |> send_to("a", hello)}
   end
 
-  defp act(impl, %{"a" => "Accept"}, _before, _now, acc) do
-    with {:ok, acc} <- link(impl, "a", acc) do
+  defp act(impl, %{"a" => "Accept"}, _before, now, acc) do
+    with {:ok, acc} <- same("Resume.stale?/2", false, impl.stale?(acc.newest, now["n"]), acc),
+         {:ok, acc} <- link(impl, "a", %{acc | newest: now["n"]}) do
       {hello, r} = impl.hello(acc.r["a"])
       {:ok, acc |> put("a", r) |> send_to("o", hello)}
     end
@@ -55,8 +58,30 @@ defmodule Tether.Conformance.Resume do
     end
   end
 
-  defp act(_impl, %{"a" => "Cut"}, _before, _now, acc),
-    do: {:ok, %{acc | net: %{"o" => "", "a" => ""}}}
+  defp act(_impl, %{"a" => "Cut"}, before, now, acc) do
+    late =
+      if now["late"] != before["late"],
+        do: Map.put(acc.late, now["n"], acc.net["a"]),
+        else: acc.late
+
+    {:ok, %{acc | net: %{"o" => "", "a" => ""}, late: late}}
+  end
+
+  # The hello of a leg that is gone. The keeper leaves alone one for a
+  # stream that is over, and one from before the newest leg.
+  defp act(impl, %{"a" => "Late", "n" => n}, _before, now, acc) do
+    {hello, late} = Map.pop!(acc.late, n)
+    acc = %{acc | late: late}
+
+    if impl.over?(acc.r["a"]) or impl.stale?(acc.newest, n) do
+      same("the newest leg a has had", now["newest"], acc.newest, acc)
+    else
+      with {:ok, r} <- impl.link(acc.r["a"], hello) do
+        {_hello, r} = impl.hello(r)
+        same("the newest leg a has had", now["newest"], n, put(%{acc | newest: n}, "a", r))
+      end
+    end
+  end
 
   defp act(impl, %{"a" => "Offer", "side" => s}, before, _now, acc) do
     byte = <<letter(s, before["r"][s]["takenIn"])>>

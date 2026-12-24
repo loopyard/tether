@@ -100,6 +100,16 @@ defmodule Tether.Resume do
   @spec hello(t()) :: {binary(), t()}
   def hello(r), do: {<<r.got::64, r.read::64, r.window::32, r.ms::32>>, %{r | told: r.read}}
 
+  @doc """
+  Whether a leg on connection `at` is older than one this side has had, on
+  connection `newest`. Each connection of a listener's client has a
+  process of its own there, so one that has ended can still have its last
+  frame to say after the next is up: acted on, it would take the stream
+  back to a leg that is gone.
+  """
+  @spec stale?(at, at) :: boolean() when at: term()
+  def stale?(newest, at), do: at < newest
+
   @doc "The bytes of a hello."
   @spec hello_bytes() :: pos_integer()
   def hello_bytes, do: @hello_bytes
@@ -207,7 +217,11 @@ defmodule Tether.Resume do
   defp tell?(r), do: not r.their_end and r.read - r.told >= max(1, div(r.window, 2))
 
   defp unsaid?(r, what), do: not :lists.member(what, r.said) and not :lists.member(what, r.acked)
-  defp say(r, what), do: %{r | said: [what | r.said], ever: [what | r.ever]}
+
+  defp say(r, what) do
+    ever = if :lists.member(what, r.ever), do: r.ever, else: [what | r.ever]
+    %{r | said: [what | r.said], ever: ever}
+  end
 
   defp carry(r, most) do
     {{:value, bytes}, waiting} = :queue.out(r.waiting)

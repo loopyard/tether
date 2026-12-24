@@ -138,4 +138,7 @@ tlc ResumeEndOnce.cfg Ends Resume.tla
 # as a lie.
 tlc ResumeToldLate.cfg Ends Resume.tla
 tlc ResumeStrict.cfg NeverBroken Resume.tla
+# And one a slow machine found: the hello of a leg that is gone, read
+# after a newer leg's.
+tlc ResumeAnyLeg.cfg Exact Resume.tla
 exit $status

@@ -247,6 +247,10 @@ defmodule Tether.StreamResumeTest do
       assert cuts > 3
     end
 
+    # Enough to meet every moment of a leg; then the rest arrives in peace,
+    # however slow the machine.
+    defp cut_often(_proxy, 40), do: 40
+
     defp cut_often(proxy, n) do
       receive do
         :enough -> n
@@ -255,6 +259,47 @@ defmodule Tether.StreamResumeTest do
           Proxy.cut(proxy)
           cut_often(proxy, n + 1)
       end
+    end
+
+    # Each connection of a client has a process of its own at the listener,
+    # so the last frame of one that ended can be read after the next is up.
+    test "a leg of a connection that is gone, heard of late, changes nothing" do
+      %{listener: l} = pair = pair()
+      {stream, handler, _} = held(c = pair.client)
+      [{pid, %{key: key}}] = Map.to_list(:sys.get_state(keepers(pair)).keepers)
+      %{leg: %{at: {born, conn}}} = :sys.get_state(pid)
+      :ok = Stream.send(stream, "one ")
+      assert there(handler, &read(&1, 4)) == "one "
+      Proxy.cut(pair.proxy)
+
+      for told <- [:paused, :resumed] do
+        assert_receive {:tether_stream, ^stream, ^told}, @wait
+        assert_receive {:theirs, ^told}, @wait
+      end
+
+      gone = spawn(fn -> :ok end)
+      hello = <<0::64, 0::64, @window::32, 30_000::32>>
+      asked = %{scope: {:id, "c"}, key: key, hello: hello, peer: gone, conn: conn, id: 1}
+      at = {born, conn + 1}
+      Tether.Stream.Keepers.asked(keepers(pair), :resume, Map.put(asked, :at, at))
+      _ = :sys.get_state(keepers(pair))
+      _ = :sys.get_state(pid)
+
+      :ok = Stream.send(stream, "two")
+      assert there(handler, &read(&1, 3)) == "two"
+      refute_received {:theirs, :paused}
+      refute_received {:tether_stream, ^stream, :paused}
+
+      # And of one the server opened, that a connection is up which is gone.
+      server = Tether.whereis(l, "c")
+      {theirs, holder, _} = held(server)
+      Tether.Stream.Keepers.up(keepers(pair), {:id, "c"}, gone, at)
+      _ = :sys.get_state(keepers(pair))
+      _ = :sys.get_state(theirs.peer)
+      :ok = Stream.send(theirs, "three")
+      assert there(holder, &read(&1, 5)) == "three"
+      refute_received {:tether_stream, ^theirs, :paused}
+      assert {:ok, %{status: :up}} = Tether.info(c)
     end
 
     test "one the server opened is carried on on its client's next connection" do

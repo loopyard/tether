@@ -28,6 +28,7 @@ defmodule Tether.ConformanceMutantsTest do
         {Mutants.ResumeFromRead, Conformance.Resume, "ResumeTrace"},
         {Mutants.ResumeToldLate, Conformance.Resume, "ResumeTrace"},
         {Mutants.ResumeEndOnce, Conformance.Resume, "ResumeTrace"},
+        {Mutants.ResumeAnyLeg, Conformance.Resume, "ResumeTrace"},
         {Mutants.ResumeForgetsDone, Conformance.Resume, "ResumeTrace"},
         {Mutants.ResumeOverEarly, Conformance.Resume, "ResumeTrace"}
       ] do

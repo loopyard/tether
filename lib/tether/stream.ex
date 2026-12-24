@@ -212,8 +212,14 @@ defmodule Tether.Stream do
   def controlling_process(%__MODULE__{} = stream, pid) when is_pid(pid),
     do: ask(stream, {:stream_owner, stream.id, stream.conn, pid})
 
-  defp ask(stream, request, wait \\ 5_000),
-    do: stream.peer |> Tether.request(request, wait) |> answer()
+  defp ask(stream, request, wait \\ 5_000) do
+    case Tether.request(stream.peer, request, wait) do
+      # Whoever keeps a stream opened with `resume:` goes only once the
+      # stream is over: a call that meets it going is told what the next is.
+      {:error, :interrupted} when stream.conn == 0 -> {:error, :disconnected}
+      answer -> answer(answer)
+    end
+  end
 
   # Reasons the other side said come as their bytes, and are read here,
   # in the caller.

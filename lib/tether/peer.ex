@@ -272,6 +272,10 @@ defmodule Tether.Peer do
     # tags stands for.
     state = %{
       core: core,
+      # Orders this node's peers by when they started: a client that is
+      # connected again has a later one. With the connection's number it
+      # says which of two connections is the newer.
+      born: System.unique_integer([:monotonic]),
       opts: opts,
       hello: opts.hello,
       # What this connection's handshake covered, for the one frame after
@@ -501,7 +505,9 @@ defmodule Tether.Peer do
     do: kept(state, :resume, conn, id, window, %{key: key, hello: hello})
 
   defp effect({:streams_up, conn}, state) do
-    if state.opts.keepers, do: Keepers.up(state.opts.keepers, scope(state), self(), conn)
+    if state.opts.keepers,
+      do: Keepers.up(state.opts.keepers, scope(state), self(), {state.born, conn})
+
     state
   end
 
@@ -1514,6 +1520,7 @@ defmodule Tether.Peer do
       scope: scope(state),
       peer: self(),
       conn: conn,
+      at: {state.born, conn},
       ms: ms,
       window: state.opts.stream_window_bytes,
       limit: state.opts.max_streams,

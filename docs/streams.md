@@ -476,6 +476,7 @@ last word.
 | a side calls `close/1` or `reset/2` | it returns `:ok`, and the other side hears on the next leg, after the bytes before it |
 | the owner exits or crashes | as in 7: the other side hears on the next leg |
 | the connection ends again before both sides have spoken | nothing is lost by it: the next leg starts from the same offsets |
+| the last frames of the connection that ended are read after the next is up | they are let go: a stream never goes back to an older connection |
 | the other side comes back as a build that speaks only revision 6 | it can't be asked, so the stream waits out its time and ends |
 
 **With an older peer.** The frames that open a leg are revision 7. On a

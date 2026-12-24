@@ -64,8 +64,10 @@ defmodule Tether.Stream.Keeper do
       asking: nil,
       telling: nil,
       opening: nil,
-      # The newest connection known to be up.
+      # A connection known to be up, to open the next leg on; and the
+      # newest this side has had a leg on or heard of.
       up: nil,
+      newest: args.at,
       # Until when a paused stream waits, and its timer.
       until: nil,
       timer: nil,
@@ -88,7 +90,7 @@ defmodule Tether.Stream.Keeper do
       own(state, args.owner)
       | r: r,
         first: args.from,
-        opening: {:gen_server.send_request(args.peer, request), args.peer, args.conn}
+        opening: {:gen_server.send_request(args.peer, request), args.peer, args.at}
     }
 
     {:noreply, state}
@@ -207,19 +209,23 @@ defmodule Tether.Stream.Keeper do
   @impl true
   # A connection is up. The side that opened the stream opens its next
   # leg on it, unless the leg it has is on this one or a later.
-  def handle_cast({:up, peer, conn}, %{side: :opened, ended: nil, over: false} = state) do
-    state = %{state | up: {peer, conn}}
+  def handle_cast({:up, peer, at}, %{side: :opened, ended: nil, over: false} = state) do
+    if Resume.stale?(state.newest, at) do
+      {:noreply, state}
+    else
+      state = %{state | up: {peer, at}, newest: at}
 
-    cond do
-      state.first -> {:noreply, state}
-      on?(state.leg, peer, conn) -> {:noreply, state}
-      match?({_, ^peer, at} when at >= conn, state.opening) -> {:noreply, state}
-      state.leg -> done(lost(state))
-      true -> {:noreply, open_leg(state)}
+      cond do
+        state.first -> {:noreply, state}
+        match?(%{at: ^at}, state.leg) -> {:noreply, state}
+        match?({_, _, ^at}, state.opening) -> {:noreply, state}
+        state.leg -> done(lost(state))
+        true -> {:noreply, open_leg(state)}
+      end
     end
   end
 
-  def handle_cast({:up, _peer, _conn}, state), do: {:noreply, state}
+  def handle_cast({:up, _peer, _at}, state), do: {:noreply, state}
 
   # The next leg, asked for by the other side under this stream's key, by
   # the peer the same id proved itself to.
@@ -233,13 +239,18 @@ defmodule Tether.Stream.Keeper do
         decided(asked, {:refuse, Codec.encode(:gone)})
         {:noreply, state}
 
+      # From a connection that has ended, heard after the next one's.
+      Resume.stale?(state.newest, asked.at) ->
+        decided(asked, {:refuse, Codec.encode(:busy)})
+        {:noreply, state}
+
       true ->
         case Resume.link(state.r, hello) do
           {:ok, r} ->
             # The leg before may not have been heard to end yet.
             state = if state.leg, do: state |> detach() |> pause(), else: state
             decided(asked, {:accept, self()})
-            done(resumed(greet(%{state | r: r}, asked)))
+            done(resumed(greet(%{state | r: r, newest: asked.at}, asked)))
 
           {:error, :broken} ->
             decided(asked, {:refuse, Codec.encode(:gone)})
@@ -331,8 +342,8 @@ defmodule Tether.Stream.Keeper do
             done(told(%{state | telling: nil}, answer))
 
           true ->
-            {_request, peer, conn} = state.opening
-            opened(%{state | opening: nil}, answer, peer, conn)
+            {_request, peer, at} = state.opening
+            opened(%{state | opening: nil}, answer, peer, at)
         end
     end
   end
@@ -350,18 +361,18 @@ defmodule Tether.Stream.Keeper do
   # ---- legs ----
 
   # A leg was asked for, and answered.
-  defp opened(state, {:ok, %Tether.Stream{id: id, conn: conn}}, peer, _conn) do
+  defp opened(state, {:ok, %Tether.Stream{id: id, conn: conn}}, peer, at) do
     state = if state.first, do: %{state | id: id}, else: state
-    done(ask(%{state | leg: %{leg(peer, conn, id) | hello: ""}}))
+    done(ask(%{state | leg: %{leg(peer, at, conn, id) | hello: ""}}))
   end
 
   # The first: whoever opened the stream is told why there is none.
-  defp opened(%{first: from} = state, {:error, reason}, _peer, _conn) when from != nil do
+  defp opened(%{first: from} = state, {:error, reason}, _peer, _at) when from != nil do
     GenServer.reply(from, {:error, reason})
     {:stop, :normal, %{state | first: nil, over: true}}
   end
 
-  defp opened(state, {:error, {:refused, {:said, said}}}, _peer, _conn) do
+  defp opened(state, {:error, {:refused, {:said, said}}}, _peer, _at) do
     case Tether.Stream.reason(said) do
       # The other side has had everything, and only its word of it was
       # lost.
@@ -379,11 +390,11 @@ defmodule Tether.Stream.Keeper do
     end
   end
 
-  defp opened(state, {:error, reason}, peer, conn) do
+  defp opened(state, {:error, reason}, peer, at) do
     cond do
       reason == :busy -> {:noreply, again(state)}
       # Another connection has come up since.
-      state.up not in [nil, {peer, conn}] -> {:noreply, open_leg(state)}
+      state.up not in [nil, {peer, at}] -> {:noreply, open_leg(state)}
       true -> {:noreply, %{state | up: nil}}
     end
   end
@@ -395,18 +406,19 @@ defmodule Tether.Stream.Keeper do
 
   defp open_leg(%{up: nil} = state), do: state
 
-  defp open_leg(%{up: {peer, conn}} = state) do
+  defp open_leg(%{up: {peer, at}} = state) do
     {hello, r} = Resume.hello(state.r)
     request = {:stream_resume, state.open, state.key, hello, state.until}
-    %{state | r: r, opening: {:gen_server.send_request(peer, request), peer, conn}}
+    %{state | r: r, opening: {:gen_server.send_request(peer, request), peer, at}}
   end
 
   # `hello`: what has come of the other side's, or nil once it has it.
   # `greet`: this side's, until it has gone.
-  defp leg(peer, conn, id) do
+  defp leg(peer, at, conn, id) do
     %{
       peer: peer,
       mref: Process.monitor(peer),
+      at: at,
       conn: conn,
       id: id,
       reading: Resume.reading(),
@@ -417,13 +429,10 @@ defmodule Tether.Stream.Keeper do
   end
 
   # On the leg the other side opened, whose hello this side has.
-  defp greet(state, %{peer: peer, conn: conn, id: id}) do
+  defp greet(state, %{peer: peer, at: at, conn: conn, id: id}) do
     {hello, r} = Resume.hello(state.r)
-    %{state | r: r, leg: %{leg(peer, conn, id) | greet: hello}}
+    %{state | r: r, leg: %{leg(peer, at, conn, id) | greet: hello}}
   end
-
-  defp on?(%{peer: peer, conn: at}, peer, conn), do: at >= conn
-  defp on?(_leg, _peer, _conn), do: false
 
   # Left: nothing more of it is read, and what it was asked is forgotten.
   defp detach(%{leg: leg} = state) do
@@ -454,11 +463,14 @@ defmodule Tether.Stream.Keeper do
     end
   end
 
-  defp carry_on(%{side: :opened, up: {peer, conn}} = state, leg)
-       when peer != leg.peer or conn > leg.conn,
-       do: open_leg(state)
+  defp carry_on(%{side: :opened, up: {_peer, at}} = state, leg) when at != leg.at,
+    do: open_leg(state)
 
   defp carry_on(state, _leg), do: state
+
+  # A leg that ended before both sides had said hello on it carried nothing
+  # on: the pause goes on, and so does its time.
+  defp pause(%{until: until} = state) when until != nil, do: state
 
   defp pause(state) do
     until = now() + state.r.ms

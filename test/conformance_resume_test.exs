@@ -10,7 +10,7 @@ defmodule Tether.ConformanceResumeTest do
 
   alias Tether.Conformance
 
-  @actions ~w(Init Open Accept Greeted Close Refused Cut Offer Finish Abort Take Say Came)
+  @actions ~w(Init Open Accept Greeted Close Refused Cut Late Offer Finish Abort Take Say Came)
 
   @files Conformance.files("ResumeTrace")
 

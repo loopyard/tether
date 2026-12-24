@@ -276,6 +276,12 @@ defmodule Tether.Conformance.Mutants do
     end
   end
 
+  defmodule ResumeAnyLeg do
+    @moduledoc "Takes the hello of a leg that is gone, after a newer one: the bug a slow machine found."
+    use ResumeCopy, but: [:stale?]
+    def stale?(_newest, _at), do: false
+  end
+
   defmodule ResumeForgetsDone do
     @moduledoc "Doesn't say again that it has the other side's end or reset."
     use ResumeCopy, but: [:link]

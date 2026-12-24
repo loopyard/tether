@@ -36,9 +36,12 @@ VARIABLES
            \* "never": o was not told of its first, and open/3 failed
   heard,   \* whether each side has the other's hello on this leg
   cuts,
+  n,       \* how many legs were opened: the number of the newest
+  newest,  \* the number of the newest a has had
+  late,    \* hellos of legs that were cut and that a may still read
   broken   \* a side found the other's word impossible: never, when honest
 
-vars == <<total, r, net, leg, heard, cuts, broken>>
+vars == <<total, r, net, leg, heard, cuts, n, newest, late, broken>>
 
 New(s) ==
   [window |-> IF s = "o" THEN WinO ELSE WinA, agreed |-> FALSE,
@@ -55,6 +58,9 @@ Init ==
   /\ leg = "down"
   /\ heard = [s \in Sides |-> FALSE]
   /\ cuts = 0
+  /\ n = 0
+  /\ newest = 0
+  /\ late = {}
   /\ broken = FALSE
 
 \* ---- the rules, as in Tether.Resume ----
@@ -137,25 +143,25 @@ Offer(s) ==
   /\ r[s].takenIn < total[s]
   /\ r[s].takenIn < r[s].upto
   /\ r' = [r EXCEPT ![s].takenIn = @ + 1]
-  /\ UNCHANGED <<total, net, leg, heard, cuts, broken>>
+  /\ UNCHANGED <<total, net, leg, heard, cuts, n, newest, late, broken>>
 
 Finish(s) ==
   /\ ~r[s].ended /\ ~r[s].reset /\ ~r[s].theirReset
   /\ r[s].takenIn = total[s]
   /\ r' = [r EXCEPT ![s].ended = TRUE]
-  /\ UNCHANGED <<total, net, leg, heard, cuts, broken>>
+  /\ UNCHANGED <<total, net, leg, heard, cuts, n, newest, late, broken>>
 
 Abort(s) ==
   /\ Resets
   /\ r[s].agreed /\ ~r[s].reset /\ ~r[s].theirReset /\ ~Over(r[s])
   /\ r' = [r EXCEPT ![s].reset = TRUE, ![s].read = r[s].got]
-  /\ UNCHANGED <<total, net, leg, heard, cuts, broken>>
+  /\ UNCHANGED <<total, net, leg, heard, cuts, n, newest, late, broken>>
 
 \* recv gives all there is.
 Take(s) ==
   /\ r[s].read < r[s].got
   /\ r' = [r EXCEPT ![s].read = r[s].got]
-  /\ UNCHANGED <<total, net, leg, heard, cuts, broken>>
+  /\ UNCHANGED <<total, net, leg, heard, cuts, n, newest, late, broken>>
 
 \* ---- the legs ----
 
@@ -169,7 +175,8 @@ Open ==
   /\ leg' = "asked"
   /\ net' = [net EXCEPT !["a"] = <<Hello(r["o"])>>]
   /\ r' = [r EXCEPT !["o"] = Told(@)]
-  /\ UNCHANGED <<total, heard, cuts, broken>>
+  /\ n' = n + 1
+  /\ UNCHANGED <<total, heard, cuts, newest, late, broken>>
 
 \* a takes it, and says its own hello.
 Accept ==
@@ -181,9 +188,26 @@ Accept ==
           /\ net' = [net EXCEPT !["a"] = <<>>, !["o"] = <<Hello(x)>>]
           /\ heard' = [heard EXCEPT !["a"] = TRUE]
           /\ leg' = "up"
+          /\ newest' = n
           /\ UNCHANGED broken
-     ELSE broken' = TRUE /\ UNCHANGED <<r, net, heard, leg>>
-  /\ UNCHANGED <<total, cuts>>
+     ELSE broken' = TRUE /\ UNCHANGED <<r, net, heard, leg, newest>>
+  /\ UNCHANGED <<total, cuts, n, late>>
+
+\* a reads the hello of a leg that is gone. Each connection has a process
+\* of its own at a listener, so it may come after a newer leg's, and is
+\* then left alone (stale?/2). Before it, a can't know: it takes the leg,
+\* whose end it hears next.
+Late(h) ==
+  /\ h \in late
+  /\ late' = late \ {h}
+  /\ IF (h.n < newest /\ Wrong /= "anyleg") \/ Over(r["a"])
+     THEN UNCHANGED <<r, newest, broken>>
+     ELSE IF Possible(r["a"], h.hello)
+     THEN /\ r' = [r EXCEPT !["a"] = Told(Link(@, h.hello))]
+          /\ newest' = h.n
+          /\ UNCHANGED broken
+     ELSE broken' = TRUE /\ UNCHANGED <<r, newest>>
+  /\ UNCHANGED <<total, net, leg, heard, cuts, n>>
 
 Greeted ==
   /\ leg = "up" /\ ~heard["o"] /\ net["o"] /= <<>>
@@ -194,7 +218,7 @@ Greeted ==
           /\ heard' = [heard EXCEPT !["o"] = TRUE]
           /\ UNCHANGED broken
      ELSE broken' = TRUE /\ UNCHANGED <<r, net, heard>>
-  /\ UNCHANGED <<total, leg, cuts>>
+  /\ UNCHANGED <<total, leg, cuts, n, newest, late>>
 
 Say(s) ==
   /\ leg = "up" /\ heard[s]
@@ -202,7 +226,7 @@ Say(s) ==
      /\ m.t /= "none"
      /\ r' = [r EXCEPT ![s] = Say1(@, m)]
      /\ net' = [net EXCEPT ![Other(s)] = Append(@, m)]
-  /\ UNCHANGED <<total, leg, heard, cuts, broken>>
+  /\ UNCHANGED <<total, leg, heard, cuts, n, newest, late, broken>>
 
 Came(s) ==
   /\ leg = "up" /\ heard[s] /\ net[s] /= <<>>
@@ -212,7 +236,7 @@ Came(s) ==
           /\ net' = [net EXCEPT ![s] = Tail(@)]
           /\ UNCHANGED broken
      ELSE broken' = TRUE /\ UNCHANGED <<r, net>>
-  /\ UNCHANGED <<total, leg, heard, cuts>>
+  /\ UNCHANGED <<total, leg, heard, cuts, n, newest, late>>
 
 \* a's word that the stream is over, which o must find it can be: settled/1.
 Settle ==
@@ -230,13 +254,13 @@ Close ==
   /\ leg = "up" /\ heard["o"] /\ net["o"] = <<>>
   /\ Over(r["a"]) /\ Next1(r["a"]).t = "none"
   /\ Settle
-  /\ UNCHANGED <<total, net, heard, cuts>>
+  /\ UNCHANGED <<total, net, heard, cuts, n, newest, late>>
 
 \* a has forgotten the stream and refuses the leg :done.
 Refused ==
   /\ Forgot
   /\ Settle
-  /\ UNCHANGED <<total, net, heard, cuts>>
+  /\ UNCHANGED <<total, net, heard, cuts, n, newest, late>>
 
 Cut ==
   /\ leg \in {"asked", "up"} /\ cuts < MaxCuts
@@ -244,7 +268,10 @@ Cut ==
   /\ net' = [s \in Sides |-> <<>>]
   /\ heard' = [s \in Sides |-> FALSE]
   /\ cuts' = cuts + 1
-  /\ UNCHANGED <<total, r, broken>>
+  \* What a had not read of the leg may be read yet.
+  /\ late' = IF leg = "asked" /\ r["o"].agreed
+             THEN late \cup {[n |-> n, hello |-> Head(net["a"])]} ELSE late
+  /\ UNCHANGED <<total, r, n, newest, broken>>
 
 Next ==
   \/ Open
@@ -253,6 +280,7 @@ Next ==
   \/ Close
   \/ Refused
   \/ Cut
+  \/ \E h \in late : Late(h)
   \/ \E s \in Sides : Offer(s)
   \/ \E s \in Sides : Finish(s)
   \/ \E s \in Sides : Abort(s)
