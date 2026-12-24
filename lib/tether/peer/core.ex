@@ -401,6 +401,7 @@ defmodule Tether.Peer.Core do
       running_bytes: core.running_bytes,
       syncs: map_size(core.syncs),
       streams: Streams.size(core.streams),
+      streams_ending: Streams.ending(core.streams),
       # Casts sent on this connection that the other side has not yet
       # said it handled, and the window they are held to.
       unacknowledged: if(sending, do: sending.next - sending.acked, else: 0),
@@ -1239,6 +1240,11 @@ defmodule Tether.Peer.Core do
       {:recv, {:open, %{reader: {from, true}} = stream}} ->
         core |> reply(from, {:error, :timeout}) |> put_stream(id, %{stream | reader: nil})
 
+      # Its stream was reset, and it did not return: its end gives back
+      # the place.
+      {:handler, _open_or_over} ->
+        emit(core, {:kill_stream_handler, conn, id})
+
       _ ->
         core
     end
@@ -1252,6 +1258,14 @@ defmodule Tether.Peer.Core do
   # (`:owner_down`), as does the caller of an open that went before the
   # answer came.
   defp on({:stream_owner_down, conn, id, reason}, %{conn: conn, status: :up} = core) do
+    # A handler that returned has ended, so its place is free before the
+    # other side hears that the stream is over.
+    core =
+      case Streams.which(core.streams, id) do
+        {:open, %{owner: pid, runs: pid}} when pid != nil -> handled(core, id)
+        _ -> core
+      end
+
     case Streams.which(core.streams, id) do
       {:open, %{phase: :opening} = stream} ->
         core
@@ -1295,7 +1309,7 @@ defmodule Tether.Peer.Core do
     case {decision, Streams.which(core.streams, id)} do
       {{:accept, pid}, {:open, %{phase: :deciding} = stream}} when is_pid(pid) ->
         core
-        |> put_stream(id, %{stream | phase: :open, owner: pid})
+        |> put_stream(id, %{stream | phase: :open, owner: pid, runs: pid})
         |> emit({:monitor, owner(core, id), pid})
         |> send_frame({:accept, id, stream.window})
         |> telemetry(:stream_open, [id, stream.open, :accepted])
@@ -1310,16 +1324,18 @@ defmodule Tether.Peer.Core do
 
   defp on({:stream_decided, _conn, _id, _decision}, core), do: core
 
-  # A handler that ended without deciding (killed by a linked exit, say):
-  # refused as one that raised.
-  defp on({:stream_handler_down, conn, id}, %{conn: conn, status: :up} = core) do
-    case Streams.which(core.streams, id) do
+  # A handler has ended, on this connection or one before it. If its
+  # stream is over, the place is free now. If it never decided (killed by a
+  # linked exit, say) the stream is refused, as by one that raised.
+  defp on({:stream_handler_down, conn, id}, core) do
+    core = emit(core, {:cancel_timer, {:stream_timeout, conn, :handler, id}})
+    core = %{core | streams: Streams.handler_ended(core.streams, {conn, id})}
+
+    case core.conn == conn and core.status == :up and Streams.which(core.streams, id) do
       {:open, %{phase: :deciding}} -> refuse_stream(core, id, Codec.encode(:raised), :raised)
       _ -> core
     end
   end
-
-  defp on({:stream_handler_down, _conn, _id}, core), do: core
 
   # A listener's peer could not take the stream's window from what all
   # its listener's peers hold (`max_listener_bytes:`): refused :busy, as
@@ -1728,6 +1744,7 @@ defmodule Tether.Peer.Core do
         {:ok,
          core
          |> emit({:kill_stream_handler, core.conn, id})
+         |> handled(id)
          |> remove(id, stream, nil)}
 
       {:open, %{phase: :opening, opener: {from, timed?}} = stream} ->
@@ -1749,7 +1766,7 @@ defmodule Tether.Peer.Core do
             do: emit(core, {:stream_tell, stream.owner, core.conn, id, {:closed, said}}),
             else: core
 
-        {:ok, core |> put_stream(id, %{stream | reset: reason}) |> settle(id)}
+        {:ok, core |> put_stream(id, %{stream | reset: reason}) |> was_reset(id) |> settle(id)}
 
       {:open, %{phase: :open}} ->
         {:ok, core}
@@ -1792,13 +1809,19 @@ defmodule Tether.Peer.Core do
         {:ok, refuse_stream(core, id, Codec.encode(:not_understood), :no_handler)}
 
       {:ok, streams} ->
+        ask = ask.(core, streams.window)
+        # One kept for its next connection is its keepers' to handle, who
+        # count its handler themselves (Tether.Stream.Keepers).
+        ours? = elem(ask, 0) == :start_stream_handler
+
         stream = %{
           Streams.stream(:deciding, name, streams.window, window, core.last_heard)
-          | opened_with: open && kept(open)
+          | opened_with: open && kept(open),
+            handler: if(ours?, do: {core.conn, id})
         }
 
         core = %{core | streams: Streams.put(streams, id, stream)}
-        {:ok, emit(core, ask.(core, streams.window))}
+        {:ok, emit(core, ask)}
     end
   end
 
@@ -2153,7 +2176,7 @@ defmodule Tether.Peer.Core do
   # told why, after the bytes sent before, and its owner is told only if
   # `tell?`.
   defp reset_here(core, id, stream, reason, why, tell?) do
-    core = answer_all(core, id, stream, {:error, :closed})
+    core = core |> answer_all(id, stream, {:error, :closed}) |> was_reset(id)
     stream = get_stream(core, id)
     core = push_frame(core, id, {:reset, id, reason})
 
@@ -2165,13 +2188,36 @@ defmodule Tether.Peer.Core do
     remove(core, id, stream, why)
   end
 
+  # Reset by either side: this side's handler of it, if that still runs,
+  # is stopped if it does so for long. Counted from the first reset, read
+  # or not.
+  defp was_reset(core, id) do
+    case get_stream(core, id) do
+      %{handler: handler, reset?: false} = stream ->
+        core = put_stream(core, id, %{stream | reset?: true})
+
+        if handler,
+          do:
+            emit(core, {:start_timer, stream_timer(core, :handler, id), core.streams.handler_ms}),
+          else: core
+
+      _ ->
+        core
+    end
+  end
+
+  # No handler runs for it any more, or none that does anything.
+  defp handled(core, id),
+    do: %{core | streams: Streams.handler_ended(core.streams, {core.conn, id})}
+
   # This side's handler, or this side itself (no handler, `max_streams`
-  # open), refuses a stream the other side opened.
+  # open), refuses a stream the other side opened. A handler that refused
+  # has done all it does.
   defp refuse_stream(core, id, reason, name) do
     core = core |> send_frame({:refuse, id, reason}) |> telemetry(:refused, [:stream, name])
 
     case Streams.which(core.streams, id) do
-      {:open, stream} -> remove(core, id, stream, nil)
+      {:open, stream} -> core |> handled(id) |> remove(id, stream, nil)
       _ -> core
     end
   end
@@ -2230,7 +2276,9 @@ defmodule Tether.Peer.Core do
   # The connection has ended, and every stream on it: an open still
   # waiting is :interrupted, whoever waits on one is told :disconnected,
   # and so is its owner, once; this side's handlers of the other side's
-  # streams are stopped, as its call handlers are.
+  # streams are stopped, as its call handlers are, and those of streams
+  # that were reset before. One whose stream had ended well goes on, and
+  # has its place on the next connection.
   defp end_streams(core) do
     core =
       :lists.foldl(
@@ -2263,13 +2311,21 @@ defmodule Tether.Peer.Core do
 
           core
           |> emit({:kill_stream_handler, core.conn, id})
+          |> handled(id)
           |> remove(id, stream, :disconnected)
         end,
         core,
         Streams.all(core.streams)
       )
 
-    %{core | streams: Streams.new(core.role, core.streams.limit, core.streams.window)}
+    core =
+      :lists.foldl(
+        fn {conn, id}, core -> emit(core, {:kill_stream_handler, conn, id}) end,
+        core,
+        Streams.stopping(core.streams)
+      )
+
+    %{core | streams: Streams.again(core.streams)}
   end
 
   # ---- the life of a connection ----
@@ -2310,7 +2366,7 @@ defmodule Tether.Peer.Core do
         due: :queue.new(),
         handed: 0,
         bodiless: %{},
-        streams: Streams.new(core.role, core.streams.limit, core.streams.window),
+        streams: Streams.again(core.streams),
         refusals: 0,
         failures: 0,
         warned: nil,

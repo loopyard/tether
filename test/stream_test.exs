@@ -35,6 +35,44 @@ defmodule Tether.StreamTest.Handler do
      end}
   end
 
+  # Reads once, and returns whatever it was told.
+  def handle_stream(:once, _peer), do: {:accept, &Stream.recv/1}
+
+  # Reads to the end, answers, and returns: the stream is over with it.
+  def handle_stream(:answer, _peer) do
+    {:accept, fn stream -> :ok = Stream.send(stream, Enum.into(stream, "")) end}
+  end
+
+  # Never looks at its stream again: it goes on until it is told, and what
+  # it traps is no reason to end.
+  def handle_stream(:deaf, peer) do
+    {:accept,
+     fn _stream ->
+       Process.flag(:trap_exit, true)
+       tell(peer, {:deaf, self()})
+
+       receive do
+         :return -> :ok
+       end
+     end}
+  end
+
+  # Gives the stream to the test and goes on, saying what it is told.
+  def handle_stream(:gives, peer) do
+    {:accept,
+     fn stream ->
+       Process.flag(:trap_exit, true)
+       :ok = Stream.controlling_process(stream, peer.assigns.test)
+       tell(peer, {:gave, self(), stream})
+
+       receive do
+         {:tether_stream, _, _} = message -> tell(peer, {:told, message})
+       end
+
+       Process.sleep(:infinity)
+     end}
+  end
+
   # Gives the stream to the test, which does with it as it likes.
   def handle_stream(:give, peer) do
     {:accept,
@@ -490,7 +528,7 @@ defmodule Tether.StreamTest do
       assert {:ok, :pong} = Tether.call(c, :ping)
 
       :ok = Stream.reset(a)
-      # Free once the other side has read the reset.
+      # Free once the other side has read the reset, and its handler ended.
       assert eventually(fn -> match?({:ok, _}, Stream.open(c, :echo)) end)
     end
 
@@ -498,6 +536,141 @@ defmodule Tether.StreamTest do
       {_l, c, _s} = pair(client: [max_streams: 1])
       {:ok, _a} = Stream.open(c, :echo)
       assert {:error, :busy} = Stream.open(c, :echo)
+    end
+  end
+
+  describe "a stream has its place until its handler has ended" do
+    # The handlers of the other side's streams that `peer` runs now.
+    defp handlers(peer), do: Task.Supervisor.children(:sys.get_state(peer).tasks) |> length()
+
+    defp deaf(peer) do
+      {:ok, stream} = Stream.open(peer, :deaf)
+      assert_receive {:deaf, handler}, 5_000
+      {stream, handler}
+    end
+
+    # No handler's time runs out while the test does, however slow it is.
+    defp patient(peer) do
+      :sys.replace_state(peer, &put_in(&1.core.streams.handler_ms, 3_600_000))
+      peer
+    end
+
+    defp places(peer) do
+      {:ok, info} = Tether.info(peer)
+      {info.streams, info.streams_ending}
+    end
+
+    test "opened and reset over and over, no more handlers run than max_streams" do
+      {_l, c, s} = pair(server: [max_streams: 3])
+      patient(s)
+
+      # Each opened and reset at once; the handlers go on, so all but the
+      # first three are refused.
+      tried =
+        for _ <- 1..200 do
+          opened =
+            case Stream.open(c, :deaf) do
+              {:ok, stream} -> Stream.reset(stream)
+              {:error, {:refused, :busy}} -> :busy
+            end
+
+          assert handlers(s) <= 3
+          opened
+        end
+
+      assert Enum.count(tried, &(&1 == :ok)) == 3
+      assert handlers(s) == 3
+      # The places are the streams' alone: a message is answered.
+      assert {:ok, :pong} = Tether.call(c, :ping)
+
+      # One that ends gives its place to one more, and no more than one.
+      assert_receive {:deaf, handler}, 5_000
+      send(handler, :return)
+      assert eventually(fn -> match?({:ok, _}, Stream.open(c, :deaf)) end)
+      assert {:error, {:refused, :busy}} = Stream.open(c, :deaf)
+      assert handlers(s) == 3
+    end
+
+    test "a handler that ends when its stream is reset gives the place back at once, every time" do
+      {_l, c, s} = pair(server: [max_streams: 2])
+
+      for _ <- 1..50 do
+        assert eventually(fn ->
+                 case Stream.open(c, :once) do
+                   {:ok, stream} -> Stream.reset(stream) == :ok
+                   {:error, {:refused, :busy}} -> false
+                 end
+               end)
+      end
+
+      assert eventually(fn -> handlers(s) == 0 end)
+      # All of them are free, and none was lost on the way.
+      assert {:ok, _} = Stream.open(c, :once)
+      assert {:ok, _} = Stream.open(c, :once)
+    end
+
+    test "streams that end as their handlers return, one after another, are never refused at the limit" do
+      {_l, c, _s} = pair(server: [max_streams: 1])
+
+      for _ <- 1..200 do
+        {:ok, stream} = Stream.open(c, :answer)
+        :ok = Stream.send(stream, "x")
+        :ok = Stream.close(stream)
+        assert {:eof, "x"} = read_all(stream)
+        assert {:error, {:refused, :no}} = Stream.open(c, {:refuse, :no})
+      end
+    end
+
+    test "Tether.info/1 says which places are held by handlers of streams that are over" do
+      {_l, c, s} = pair(server: [max_streams: 2])
+      patient(s)
+      {one, handler} = deaf(c)
+      {_two, _} = deaf(c)
+      assert places(s) == {2, 0}
+
+      :ok = Stream.reset(one)
+      assert eventually(fn -> places(s) == {1, 1} end)
+      # The side that opened it holds nothing more of it.
+      assert places(c) == {1, 0}
+      assert {:error, {:refused, :busy}} = Stream.open(c, :once)
+
+      send(handler, :return)
+      assert eventually(fn -> places(s) == {1, 0} end)
+      assert {:ok, _} = Stream.open(c, :once)
+    end
+
+    test "a handler whose time is up is killed, and its place is the next stream's" do
+      {_l, c, s} = pair(server: [max_streams: 1])
+      patient(s)
+      {stream, handler} = deaf(c)
+      ref = Process.monitor(handler)
+      :ok = Stream.reset(stream)
+      assert eventually(fn -> places(s) == {0, 1} end)
+      assert {:error, {:refused, :busy}} = Stream.open(c, :once)
+
+      # The timer, when the test says so and not when the clock does.
+      [timer] = for {{_, _, :handler, _} = tag, _} <- :sys.get_state(s).timers, do: tag
+      send(s, timer)
+      assert_receive {:DOWN, ^ref, _, _, :killed}, 60_000
+      assert eventually(fn -> places(s) == {0, 0} end)
+      assert {:ok, _} = Stream.open(c, :once)
+    end
+
+    test "a handler has the whole of its time after a reset, also one that gave its stream away" do
+      {_l, c, _s} = pair()
+      {:ok, stream} = Stream.open(c, :gives)
+      assert_receive {:gave, handler, theirs}, 60_000
+      ref = Process.monitor(handler)
+
+      # Read before the reset is sent, so before the other side's clock
+      # starts: a slow machine only makes the wait longer.
+      before = System.monotonic_time(:millisecond)
+      :ok = Stream.reset(stream, :enough)
+      # The owner is told, and the handler, which would say so, is not.
+      assert_receive {:tether_stream, ^theirs, {:closed, {:reset, :enough}}}, 60_000
+      assert_receive {:DOWN, ^ref, _, _, :killed}, 60_000
+      assert System.monotonic_time(:millisecond) - before >= Tether.Streams.handler_ms()
+      refute_received {:told, _}
     end
   end
 

@@ -20,7 +20,7 @@ defmodule Tether.Stream.Keeper do
   # over, `:disconnected`, as any stream is when its connection ends.
   use GenServer, restart: :temporary
 
-  alias Tether.{Codec, Resume, Telemetry}
+  alias Tether.{Codec, Resume, Streams, Telemetry}
   alias Tether.Stream.Keepers
 
   # How much goes to the peer at once: two frames of a stream.
@@ -28,8 +28,6 @@ defmodule Tether.Stream.Keeper do
   # What it was opened with is held as bytes up to this many (as
   # `Tether.streams/1` shows it), and of a bigger one only its name.
   @kept_open 1_024
-  # The least time a handler has to return once its stream was reset.
-  @least_ms 5_000
   # How long before a leg the other side had no room for is asked for
   # again.
   @again_ms 500
@@ -746,7 +744,7 @@ defmodule Tether.Stream.Keeper do
   # may last. (One whose stream ended cleanly goes on to its own end.)
   defp linger(%{lingers: false, handler: pid, r: r} = state)
        when pid != nil and (r.reset != nil or r.their_reset != nil) do
-    Process.send_after(self(), :stop_handler, max(r.ms, @least_ms))
+    Process.send_after(self(), :stop_handler, max(r.ms, Streams.handler_ms()))
     %{state | lingers: true}
   end
 

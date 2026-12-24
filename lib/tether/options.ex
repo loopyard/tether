@@ -331,8 +331,9 @@ defmodule Tether.Options do
       limit: true,
       group: "Limits",
       doc:
-        "streams open on a connection at once, opened by either side; past it this side's " <>
-          "`Tether.Stream.open/3` is `{:error, :busy}`, and the other side's is refused `:busy`"
+        "streams open on a connection at once, opened by either side, each counted until its " <>
+          "handler on this side has ended; past it this side's `Tether.Stream.open/3` is " <>
+          "`{:error, :busy}`, and the other side's is refused `:busy`"
     },
     stream_window_bytes: %{
       side: :both,

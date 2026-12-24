@@ -1140,6 +1140,106 @@ defmodule Tether.PeerCoreTest do
     end
   end
 
+  describe "the handler of the other side's stream" do
+    # A server with room for one, whose handler has accepted stream 1.
+    defp accepted do
+      core = %{up(:server, max_streams: 1) | revision: 7}
+      {core, effects} = go(core, [data({:open, 1, Codec.encode(:file), 10})])
+      assert {:start_stream_handler, conn, 1, _, _} = effect(effects, :start_stream_handler)
+      {core, _} = go(core, [{:stream_decided, conn, 1, {:accept, self()}}])
+      {core, conn}
+    end
+
+    defp opened(core, id), do: go(core, [data({:open, id, Codec.encode(:file), 10})]) |> elem(1)
+    defp reset(id), do: data({:reset, id, Codec.encode(:no)})
+
+    test "has the stream's place after a reset, for a time, and is then stopped" do
+      {core, conn} = accepted()
+      {core, effects} = go(core, [reset(1)])
+      timer = {:stream_timeout, conn, :handler, 1}
+      ms = Tether.Streams.handler_ms()
+      assert {:start_timer, ^timer, ^ms} = effect(effects, :start_timer)
+      assert [{:refuse, 3, _}] = sent(opened(core, 3))
+
+      # Its time is up: stopped, and the place is free once it has ended.
+      {core, effects} = go(core, [timer])
+      assert {:kill_stream_handler, ^conn, 1} = effect(effects, :kill_stream_handler)
+      assert [{:refuse, 3, _}] = sent(opened(core, 3))
+      {core, effects} = go(core, [{:stream_handler_down, conn, 1}])
+      assert {:cancel_timer, ^timer} = effect(effects, :cancel_timer)
+      assert {:start_stream_handler, _, 3, _, _} = effect(opened(core, 3), :start_stream_handler)
+    end
+
+    test "is given as long after a reset whose bytes are not yet read" do
+      {core, conn} = accepted()
+      {core, effects} = go(core, [data({:bytes, 1, "abc"}), reset(1)])
+
+      assert {:start_timer, {:stream_timeout, ^conn, :handler, 1}, _} =
+               effect(effects, :start_timer)
+
+      {_, effects} = go(core, [{:stream_timeout, conn, :handler, 1}])
+      assert {:kill_stream_handler, ^conn, 1} = effect(effects, :kill_stream_handler)
+    end
+
+    test "of a stream that ended well goes on to its own end, with its place" do
+      {core, conn} = accepted()
+
+      {core, effects} =
+        go(core, [
+          data({:end, 1}),
+          {:request, {:h, :tag}, {:stream_close, 1, conn}, 0},
+          {:request, {:h, :tag}, {:stream_recv, 1, conn, :infinity}, 0}
+        ])
+
+      # Closed, read to its end, and over.
+      assert core.streams.open == %{}
+
+      assert [{:end, 1} | _] =
+               for({:send_stream, 1, bytes, _} <- effects, do: :erlang.binary_to_term(bytes))
+
+      refute effect(effects, :start_timer)
+      assert [{:refuse, 3, _}] = sent(opened(core, 3))
+
+      # The connection ends, and it is left to it.
+      {core, effects} = go(core, [{:link_down, :closed}])
+      refute effect(effects, :kill_stream_handler)
+      {core, _} = go(core, [{:stream_handler_down, conn, 1}])
+      assert core.streams.left == %{}
+    end
+
+    test "that ends to end its stream frees the place before the end is said" do
+      {core, conn} = accepted()
+      {core, _} = go(core, [data({:end, 1}), {:stream_owner_down, conn, 1, :normal}])
+      assert {:start_stream_handler, _, 3, _, _} = effect(opened(core, 3), :start_stream_handler)
+      # The same for one that crashes: nothing is left to stop.
+      {core, conn} = accepted()
+      {core, effects} = go(core, [{:stream_owner_down, conn, 1, :boom}])
+      refute effect(effects, :start_timer)
+      assert {:start_stream_handler, _, 3, _, _} = effect(opened(core, 3), :start_stream_handler)
+    end
+
+    test "of a stream that was reset is stopped when the connection ends" do
+      {core, conn} = accepted()
+      {core, _} = go(core, [reset(1)])
+      {_, effects} = go(core, [{:link_down, :closed}])
+      assert {:kill_stream_handler, ^conn, 1} = effect(effects, :kill_stream_handler)
+    end
+
+    test "that refused, or was stopped before it decided, has no place" do
+      core = %{up(:server, max_streams: 1) | revision: 7}
+      {core, _} = go(core, [data({:open, 1, Codec.encode(:file), 10})])
+      {refused, _} = go(core, [{:stream_decided, core.conn, 1, {:refuse, Codec.encode(:no)}}])
+
+      assert {:start_stream_handler, _, 3, _, _} =
+               effect(opened(refused, 3), :start_stream_handler)
+
+      {stopped, _} = go(core, [reset(1)])
+
+      assert {:start_stream_handler, _, 3, _, _} =
+               effect(opened(stopped, 3), :start_stream_handler)
+    end
+  end
+
   describe "a stream that outlives its connection (revision 7)" do
     @key :binary.copy(<<1>>, 16)
     @resume_hello :binary.copy(<<0>>, 24)

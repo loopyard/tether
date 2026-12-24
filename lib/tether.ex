@@ -153,6 +153,9 @@ defmodule Tether do
       other side's calls this side's handler runs, and `running_bytes`
       their bytes as they came (held to `max_calls:` and
       `max_call_bytes:`). `syncs`: callers waiting in `sync/2`.
+    * `streams`: streams open, by either side. `streams_ending`: streams
+      that are over and whose handler on this side is still running. The
+      two together are held to `max_streams:`.
     * `unacknowledged` and `unacknowledged_bytes`: casts sent and not yet
       said handled by the other side, held to `cast_window` (`%{casts:,
       bytes:}`, the smaller of the two sides' `max_casts:` and
@@ -192,6 +195,8 @@ defmodule Tether do
           running: non_neg_integer(),
           running_bytes: non_neg_integer(),
           syncs: non_neg_integer(),
+          streams: non_neg_integer(),
+          streams_ending: non_neg_integer(),
           unacknowledged: non_neg_integer(),
           unacknowledged_bytes: non_neg_integer(),
           cast_window: %{casts: pos_integer(), bytes: pos_integer()} | nil,

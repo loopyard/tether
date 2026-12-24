@@ -17,18 +17,28 @@ defmodule Tether.Streams do
   # (`room`: what the other side may still send it), and says when it has
   # read half of it (`credit/1`); it sends no more than the other side
   # said it would hold (`credit`).
+  #
+  # A stream has its place, one of `limit`, for as long as it is open, and
+  # after that for as long as this side's handler of it still runs
+  # (`left`). So the other side never has more handlers running here than
+  # it may have streams open, however it ends them.
 
   @max_id 0x7FFFFFFF
   @max_window 0x7FFFFFFF
   # Reasons that crossed for streams that ended, so a later call on one
   # is told why: at most as many as streams may be open.
   @kept_reasons 32
+  # How long a handler has to return once its stream was reset.
+  @handler_ms 5_000
 
   @typedoc "A stream's id on its connection."
   @type id :: pos_integer()
 
   @type stream :: map()
   @type t :: map()
+
+  @typedoc "A handler of the other side's stream: its connection's number, and the id."
+  @type handler :: {pos_integer(), id()}
 
   @doc "The largest id, and the largest window or credit, that may be said."
   @spec max_id() :: pos_integer()
@@ -38,8 +48,17 @@ defmodule Tether.Streams do
   def max_window, do: @max_window
 
   @doc """
+  How long, in milliseconds, a handler may go on once its stream was
+  reset, by either side, before it is stopped: long enough to notice and
+  tidy up, and not so long that a stuck one keeps its place from the
+  other side's next stream.
+  """
+  @spec handler_ms() :: pos_integer()
+  def handler_ms, do: @handler_ms
+
+  @doc """
   No streams yet, on a connection where this side is `role`, holds at most
-  `limit` streams open, and takes `window` bytes of each unread.
+  `limit` streams, and takes `window` bytes of each unread.
   """
   @spec new(:client | :server, pos_integer(), pos_integer()) :: t()
   def new(role, limit, window) do
@@ -51,11 +70,31 @@ defmodule Tether.Streams do
       next: if(role == :client, do: 1, else: 2),
       theirs: 0,
       open: %{},
+      # The handlers still running of streams that are over, and whether
+      # each was reset (and so is stopped in time).
+      left: %{},
+      # How long such a one has.
+      handler_ms: @handler_ms,
       # Why streams that ended badly did, for whoever asks after.
       why: %{},
       said: :queue.new()
     }
   end
+
+  @doc """
+  The same side on its next connection: no streams, but the handlers that
+  are still running from the last.
+  """
+  @spec again(t()) :: t()
+  def again(t),
+    do: %{new(t.role, t.limit, t.window) | left: t.left, handler_ms: t.handler_ms}
+
+  # Whether every place is taken.
+  defp full?(t), do: map_size(t.open) + map_size(t.left) >= t.limit
+
+  @doc "How many places are held by streams that are over, their handlers still running."
+  @spec ending(t()) :: non_neg_integer()
+  def ending(t), do: map_size(t.left)
 
   @doc "How many streams are open."
   @spec size(t()) :: non_neg_integer()
@@ -75,19 +114,19 @@ defmodule Tether.Streams do
 
   @doc """
   An id for a stream this side opens: `{:ok, id, t}`, or `{:error,
-  :busy}` with `limit` open already (or every id used).
+  :busy}` with every place taken (or every id used).
   """
   @spec next(t()) :: {:ok, id(), t()} | {:error, :busy}
   def next(t) do
-    if map_size(t.open) >= t.limit or t.next > @max_id,
+    if full?(t) or t.next > @max_id,
       do: {:error, :busy},
       else: {:ok, t.next, %{t | next: t.next + 2}}
   end
 
   @doc """
   The other side opens `id`, saying `window`: `{:ok, t}` to decide on it,
-  `{:busy, t}` (its id is used up, and it is refused) with `limit` open,
-  or `{:error, :not_an_envelope}` for an id that is not the other side's
+  `{:busy, t}` (its id is used up, and it is refused) with every place
+  taken, or `{:error, :not_an_envelope}` for an id that is not the other side's
   next or a window that can't be.
   """
   @spec theirs(t(), term(), term()) :: {:ok | :busy, t()} | {:error, :not_an_envelope}
@@ -99,7 +138,7 @@ defmodule Tether.Streams do
       not (is_integer(window) and window >= 1 and window <= @max_window) ->
         {:error, :not_an_envelope}
 
-      map_size(t.open) >= t.limit ->
+      full?(t) ->
         {:busy, %{t | theirs: id}}
 
       true ->
@@ -140,12 +179,26 @@ defmodule Tether.Streams do
 
   @doc """
   `id` has ended; calls on it from now on are told `why` (`:closed` is
-  said of any whose reason is not kept).
+  said of any whose reason is not kept). Its place is free, unless its
+  handler still runs.
   """
   @spec delete(t(), id(), term()) :: t()
-  def delete(t, id, :closed), do: %{t | open: Map.delete(t.open, id)}
-
   def delete(t, id, why) do
+    left =
+      case t.open do
+        %{^id => %{handler: handler, reset?: reset?}} when handler != nil ->
+          Map.put(t.left, handler, reset?)
+
+        _ ->
+          t.left
+      end
+
+    deleted(%{t | left: left}, id, why)
+  end
+
+  defp deleted(t, id, :closed), do: %{t | open: Map.delete(t.open, id)}
+
+  defp deleted(t, id, why) do
     said = :queue.in(id, t.said)
 
     {said, kept} =
@@ -158,6 +211,25 @@ defmodule Tether.Streams do
 
     %{t | open: Map.delete(t.open, id), why: Map.put(kept, id, why), said: said}
   end
+
+  @doc """
+  `handler` has ended: a stream of it that is over gives back its place,
+  and one that is open is no longer its.
+  """
+  @spec handler_ended(t(), handler()) :: t()
+  def handler_ended(t, {_conn, id} = handler) do
+    open =
+      case t.open do
+        %{^id => %{handler: ^handler} = stream} -> Map.put(t.open, id, %{stream | handler: nil})
+        open -> open
+      end
+
+    %{t | open: open, left: Map.delete(t.left, handler)}
+  end
+
+  @doc "The handlers still running of streams that were reset, in order."
+  @spec stopping(t()) :: [handler()]
+  def stopping(t), do: :lists.sort(for {handler, true} <- t.left, do: handler)
 
   @doc """
   A stream: opened by this side (`:opening`, until the other side
@@ -177,6 +249,11 @@ defmodule Tether.Streams do
       opened_with: nil,
       at: now,
       owner: nil,
+      # This side's handler of it and its process, while that runs, and
+      # whether the stream was reset, by either side.
+      handler: nil,
+      runs: nil,
+      reset?: false,
       # Who waits for the other side's answer (:opening).
       opener: nil,
       window: window,

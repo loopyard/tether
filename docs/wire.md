@@ -893,7 +893,7 @@ the leg and ends the stream. The connection stays up.
 | Any term not in the table above, a field of the wrong kind (a `ref` that is not an integer, a message or a reply that is not a binary, a `left` that is negative or not an integer or `nil`), `:here` again, `{:replaced, _}` sent to a server | closes (`:not_an_envelope`) |
 | A stream frame on a revision 5 connection, or `keep` or `resume` on a revision 6 one, or either with a `key` not of 16 bytes or a `hello` not of 24; an `open` whose `id` is the receiver's own kind (odd for a client's, even for a server's), not bigger than the other side's last, or past 2,147,483,647; a `window` or `credit` not 1 to 2,147,483,647, or credit that makes what may be sent more than that; any stream frame for an `id` never opened; `bytes` empty or over 65,536 bytes, or `bytes` or `end` after that side's `end`; an `accept` or `refuse` for a stream not waiting for one; a `reason` over 1,024 bytes | closes (`:not_an_envelope`) |
 | `bytes` past the window the receiver gave | closes (`:overloaded`) |
-| An `open` (or a `keep`, or a `resume`) while `max_streams` are open, or past a listener's `max_listener_bytes` | `{:refuse, id, :busy}`, and stays up |
+| An `open` (or a `keep`, or a `resume`) while `max_streams` have a place (a stream has its own until it is over and the receiver's handler of it has ended), or past a listener's `max_listener_bytes` | `{:refuse, id, :busy}`, and stays up |
 | Any stream frame for a stream that is over | dropped |
 | A cast out of order, a heartbeat whose `sent` is wrong | closes (`:gap`) |
 | Casts past the window | closes (`:overloaded`) |

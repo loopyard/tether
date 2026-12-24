@@ -121,6 +121,15 @@ defmodule Tether.Handler do
   No clause for `open`, or no `handle_stream/2` at all, is a refusal
   `:not_understood`; one that raises is `:raised`, and anything else it
   returns `:bad_reply`.
+
+  The stream counts in `max_streams:` until `fun` has returned. Once the
+  stream is reset, by either side, `fun` has 5 seconds to return, and its
+  process is then killed (one opened with `resume:` has its pause's time,
+  if that is longer). That can't be trapped, and no `after` block runs:
+  cleanup that may take longer belongs in a process that is not linked to
+  this one and monitors it. A handler that gave its stream away with
+  `Tether.Stream.controlling_process/2` is not told of the reset, and is
+  killed all the same.
   """
   @callback handle_stream(open :: term(), peer()) ::
               {:accept, (Tether.Stream.t() -> term())} | {:refuse, reason :: term()}
