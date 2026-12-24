@@ -2,9 +2,10 @@
 
 This page is for someone writing a second Tether peer, in Elixir or
 in another language, without reading Tether's code. It describes
-revision 6 of the wire: revision 5's handshake, the first whose peers
+revision 7 of the wire: revision 5's handshake, the first whose peers
 say which revisions they speak, so that a later one can be deployed one
-end at a time, and after it calls, casts and streams. Every byte string
+end at a time, and after it calls, casts and streams, one of which may
+outlive its connection. Every byte string
 and every frame shape on it is checked against the code by
 `test/wire_doc_test.exs`, so if the wire changes and this page doesn't,
 CI fails.
@@ -195,7 +196,7 @@ A worked example, `{:ok, -1, "hi", [1.5], %{"b" => true, "a" => nil}}`:
 ## Each side says the revisions of the wire it speaks
 
 A **revision** is a number for this page: the handshake's frames and
-what is said after it. This page is revision 6. A change that an older
+what is said after it. This page is revision 7. A change that an older
 peer could misread gets the next number, and a build may speak more than
 one. On the wire a list of revisions is one binary: each revision as 4
 bytes, big-endian, unsigned, the smallest first, each bigger than the
@@ -203,7 +204,7 @@ one before, 1 to 8 of them, each from 1 to 2,147,483,647. What a build
 of today says:
 
 ```vector revisions.example
-0000000500000006
+000000050000000600000007
 ```
 
 The client says its revisions in `hello`. The server picks the highest
@@ -229,14 +230,16 @@ in common can still tell each other so:
 | `{:refused, :handshake, revisions}` | what a server with none of the client's revisions answers: its own list |
 
 ```vector frame.refused.handshake
-836803770772656675736564770968616e647368616b656d000000080000000500000006
+836803770772656675736564770968616e647368616b656d0000000c000000050000000600000007
 ```
 
-Everything else on this page belongs to revision 6. Revision 5 is the
-same, handshake and all, but for the seven frames of streams ("Streams",
-below), which it does not have: a build of today speaks both, and with a
-peer that speaks only 5 it speaks 5 and opens no stream. No proof covers that
-refusal: with no revision in common there is no transcript to prove it
+Everything else on this page belongs to revision 7. Revision 6 is the
+same, handshake and all, but for the two frames of a stream that
+outlives its connection, `keep` and `resume`; revision 5 has none of the
+frames of streams ("Streams", below). A build of today speaks all three.
+With a peer that speaks up to 6 it speaks 6, and a stream ends with its
+connection; with one that speaks only 5 it opens no stream. No proof
+covers that refusal: with no revision in common there is no transcript to prove it
 over. So a client takes it as a failed dial, like any other, and dials
 again at its backoff. What it is for is whoever runs the client: Tether
 logs once, as a warning, which revisions each end speaks and which end
@@ -247,11 +250,11 @@ A client writes its hello before it knows which revision will be picked.
 So a later revision may add fields to a hello only at its end, and a
 server reads the fields of the revision it picks and leaves the rest
 unread. A server of this page takes this hello, from a client that
-speaks 5 and a later 7 whose revision 7 added a seventh field, and
+speaks 5 and a later 8 whose revision 8 added a seventh field, and
 picks 5:
 
 ```vector frame.hello.later
-836807770568656c6c6f6d0000000800000005000000076d0000000474696e79
+836807770568656c6c6f6d0000000800000005000000086d0000000474696e79
 6d0000000800000001000000026d00000004001000006d000000201111111111
 1111111111111111111111111111111111111111111111111111116d00000004
 6d6f7265
@@ -537,6 +540,8 @@ after `:here` without waiting.
 | `{:pong, sent, handled}` | either | the answer to a ping, the same fields from the answering side |
 | `{:replaced, proof}` | server | another connection took this client's id; `proof` label `replaced` |
 | `{:open, id, open, window}` | either | opens stream `id`; `open` the ETF bytes of what it is for, plain data; `window` the bytes of it the opener holds unread, 1 to 2,147,483,647 (see "Streams") |
+| `{:keep, id, open, window, key, hello}` | either | as `open`, for a stream that is to outlive this connection; `key` 16 random bytes that name it from now on; `hello` 24 bytes (see "A stream that outlives its connection") |
+| `{:resume, id, window, key, hello}` | either | opens stream `id` to carry on the stream `key`, from the side that opened that one |
 | `{:accept, id, window}` | either | the other side's handler took stream `id`; `window` as in `open` |
 | `{:refuse, id, reason}` | either | it did not; `reason` the ETF bytes of a term, plain data, at most 1,024 bytes |
 | `{:bytes, id, bytes}` | either | the next 1 to 65,536 bytes of stream `id` |
@@ -783,6 +788,90 @@ for a stream that is over is on its way from before the other side heard
 so: it is dropped. What came before a `reset` is still read, before the
 reset is.
 
+### A stream that outlives its connection
+
+Revision 7. A stream opened with `keep` in place of `open` is carried by
+one ordinary stream after another, a *leg* on each connection. A leg is
+opened, accepted, refused, credited and ended as any stream is; its
+bytes are not the application's own but the pieces below. Its first leg
+is opened with `keep`. When a connection ends and the next is up, the
+side that sent `keep` opens the next leg on it with `resume`, naming the
+same `key`; the other side never does.
+
+```text
+opener                                              other side
+  |-- {:keep, id, open, window, key, hello} -------->|  its handler decides
+  |<- {:accept, id, window} -------------------------|
+  |<- {:bytes, id, hello, then pieces} --------------|
+  |-- {:bytes, id, pieces} ------------------------->|
+  x  the connection ends; another comes up           x
+  |-- {:resume, id, window, key, hello} ------------>|  it has the stream `key`
+  |<- {:accept, id, window} -------------------------|  of this same peer
+  |<- {:bytes, id, hello, then pieces} --------------|
+```
+
+Each side says one hello a leg: the opener in its frame, the other as
+the first 24 bytes it sends on the leg. The opener sends no piece until
+it has read it. Integers are unsigned and big-endian:
+
+| Bytes | Field | |
+|---|---|---|
+| 8 | `got` | the bytes of the stream it has received, on every leg together |
+| 8 | `read` | how many of those its application has read |
+| 4 | `window` | the bytes it holds, 1 to 2,147,483,647 |
+| 4 | `ms` | how long it waits for the next connection; 0 for not at all |
+
+On the first leg the stream's window and its wait become the smaller of
+the two sides'; every later hello says those. Then, in any order, on
+either side:
+
+<!-- pieces -->
+| Piece | Bytes | What it says |
+|---|---|---|
+| bytes | `00`, their number (4 bytes, at least 1), then they | the next bytes of the stream |
+| taken | `01`, `read` (8 bytes) | its application has read this many in all; sent once half a window more has been |
+| end | `02` | it sends no more, after every byte before this |
+| reset | `03`, the reason's length (2 bytes, at most 1,024), then the reason, as in `reset` | the stream is over, both ways, after every byte before this |
+| has the end | `04` | it has the other side's end, and so everything before it |
+| has the reset | `05` | it has the other side's reset |
+
+The rules:
+
+- **A side sends from the other's `got`.** The first bytes on a leg are
+  those at that offset. So none is lost and none comes twice.
+- **It sends no byte past `read` + the window**, by the last `read` it
+  was told, in a hello or in taken, and holds each byte until it is told
+  it was read. So neither side holds more than a window unread and a
+  window sent.
+- **An end and a reset are said again on every leg** until the other
+  side says it has them. What came before a reset is still sent first.
+- **The leg is read whether or not the application reads**, so what is
+  taken is heard while the stream's own window is full.
+- **When it is over the other side ends the leg**, with `end`, and the
+  opener does then. It is over for a side once it has said it has the
+  other's end and been told the other has its own, or once it has said it
+  has the other's reset, or been told the other has its own. An opener
+  for which it is over but whose leg was cut opens one more, to hear.
+
+A `resume` is refused with one of these reasons; the opener takes any it
+doesn't know as `:gone`:
+
+| Reason | Then |
+|---|---|
+| `:gone` | the other side has no such stream of this peer: its time ran out, it was never here, or its hello can't be true. It ends, as at the end of a connection |
+| `:done` | the other side had it, and it is over: everything arrived, both ways |
+| `:busy` | `max_streams` are open on the connection: try again |
+
+A stream is found only under the identity that opened it, the id its
+`authenticate:` gave. A peer with another id that sends the right `key`
+is refused `:gone`, as one that made it up is.
+
+A hello whose `got` is less than what was already said to be read or
+more than was sent, whose `read` is over its `got` or less than was said
+before, or whose `window` or `ms` is not the one agreed; bytes past the
+window; and any piece not in the table: the side that finds one resets
+the leg and ends the stream. The connection stays up.
+
 ### What a receiver refuses
 
 | What arrives | What the receiver does |
@@ -794,9 +883,9 @@ reset is.
 | Bytes that are not one ETF term, a compressed term, or an atom it doesn't know in the envelope itself | closes (`:not_a_term`, `:compressed`) |
 | A frame over 64 KB that is not a tuple of atoms, integers and binaries (every envelope above that can be that big is one) | closes (`:not_an_envelope`) without decoding it, so it can't grow 16 times in memory first |
 | Any term not in the table above, a field of the wrong kind (a `ref` that is not an integer, a message or a reply that is not a binary, a `left` that is negative or not an integer or `nil`), `:here` again, `{:replaced, _}` sent to a server | closes (`:not_an_envelope`) |
-| A stream frame on a revision 5 connection; an `open` whose `id` is the receiver's own kind (odd for a client's, even for a server's), not bigger than the other side's last, or past 2,147,483,647; a `window` or `credit` not 1 to 2,147,483,647, or credit that makes what may be sent more than that; any stream frame for an `id` never opened; `bytes` empty or over 65,536 bytes, or `bytes` or `end` after that side's `end`; an `accept` or `refuse` for a stream not waiting for one; a `reason` over 1,024 bytes | closes (`:not_an_envelope`) |
+| A stream frame on a revision 5 connection, or `keep` or `resume` on a revision 6 one, or either with a `key` not of 16 bytes or a `hello` not of 24; an `open` whose `id` is the receiver's own kind (odd for a client's, even for a server's), not bigger than the other side's last, or past 2,147,483,647; a `window` or `credit` not 1 to 2,147,483,647, or credit that makes what may be sent more than that; any stream frame for an `id` never opened; `bytes` empty or over 65,536 bytes, or `bytes` or `end` after that side's `end`; an `accept` or `refuse` for a stream not waiting for one; a `reason` over 1,024 bytes | closes (`:not_an_envelope`) |
 | `bytes` past the window the receiver gave | closes (`:overloaded`) |
-| An `open` while `max_streams` are open, or past a listener's `max_listener_bytes` | `{:refuse, id, :busy}`, and stays up |
+| An `open` (or a `keep`, or a `resume`) while `max_streams` are open, or past a listener's `max_listener_bytes` | `{:refuse, id, :busy}`, and stays up |
 | Any stream frame for a stream that is over | dropped |
 | A cast out of order, a heartbeat whose `sent` is wrong | closes (`:gap`) |
 | Casts past the window | closes (`:overloaded`) |

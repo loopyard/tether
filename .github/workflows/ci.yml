@@ -214,11 +214,11 @@ jobs:
           git add -N formal/tla/traces
           git diff --exit-code --stat formal/tla/traces
       - name: Replay the committed traces, and catch every mutant
-        run: mix test test/conformance_casts_test.exs test/conformance_calls_test.exs test/conformance_core_test.exs test/conformance_mutants_test.exs
+        run: mix test test/conformance_casts_test.exs test/conformance_calls_test.exs test/conformance_core_test.exs test/conformance_resume_test.exs test/conformance_mutants_test.exs
       - name: Replay a fresh set, ten times as large, with another seed
         run: |
           TRACE_SCALE=10 JAVA=java formal/tla/traces.sh "$RUNNER_TEMP/traces" "${{ github.run_id }}"
-          CONFORMANCE_TRACES="$RUNNER_TEMP/traces" mix test test/conformance_casts_test.exs test/conformance_calls_test.exs test/conformance_core_test.exs
+          CONFORMANCE_TRACES="$RUNNER_TEMP/traces" mix test test/conformance_casts_test.exs test/conformance_calls_test.exs test/conformance_core_test.exs test/conformance_resume_test.exs
       - name: Check the models
         run: JAVA=java formal/tla/run.sh
 

@@ -723,7 +723,7 @@ defmodule Tether.HandshakeTest do
         s = Wire.open(port)
         :ok = Wire.send_term(s, Wire.hello("gaps"))
 
-        assert {:ok, {:welcome, 6, <<5::32, 6::32>>, 1, _, <<1_048_576::32>>, _, _, _}} =
+        assert {:ok, {:welcome, 7, <<5::32, 6::32, 7::32>>, 1, _, <<1_048_576::32>>, _, _, _}} =
                  Wire.recv_term(s)
 
         :ok = Wire.send_term(s, {:proof, nil, :erlang.term_to_binary(said)})
@@ -797,13 +797,13 @@ defmodule Tether.HandshakeTest do
         {:ok, frame} = :gen_tcp.recv(s, 0, 1_000)
         refute :binary.match(frame, @secret) != :nomatch
 
-        {:welcome, 5, <<5::32, 6::32>>, 1, ^versions, <<1_048_576::32>>, theirs, server_nonce,
-         server_mac} = :erlang.binary_to_term(frame)
+        {:welcome, 5, <<5::32, 6::32, 7::32>>, 1, ^versions, <<1_048_576::32>>, theirs,
+         server_nonce, server_mac} = :erlang.binary_to_term(frame)
 
         transcript =
           Tether.Canonical.encode(
-            {5, [5], [5, 6], "greeting", [1], [1], 1, 1_048_576, 1_048_576, nonce, server_nonce,
-             <<>>}
+            {5, [5], [5, 6, 7], "greeting", [1], [1], 1, 1_048_576, 1_048_576, nonce,
+             server_nonce, <<>>}
           )
 
         framed = [<<byte_size(transcript)::32>>, transcript]
@@ -890,7 +890,7 @@ defmodule Tether.HandshakeTest do
 
       {:ok, s} = :gen_tcp.accept(fake, 2_000)
 
-      {:ok, {:hello, <<5::32, 6::32>>, _name, versions, <<1_048_576::32>>, _nonce}} =
+      {:ok, {:hello, <<5::32, 6::32, 7::32>>, _name, versions, <<1_048_576::32>>, _nonce}} =
         Wire.recv_term(s)
 
       welcome =
@@ -931,8 +931,8 @@ defmodule Tether.HandshakeTest do
       :ok = Wire.send_term(s, Wire.hello("greeting"))
 
       {:ok,
-       {:welcome, 6, <<5::32, 6::32>>, 1, _versions, <<1_048_576::32>>, server_hello, _nonce,
-        server_mac}} =
+       {:welcome, 7, <<5::32, 6::32, 7::32>>, 1, _versions, <<1_048_576::32>>, server_hello,
+        _nonce, server_mac}} =
         Wire.recv_term(s)
 
       # The server's proof over its own hello, as is; and over the bytes a
@@ -964,7 +964,8 @@ defmodule Tether.HandshakeTest do
       :ok = Wire.send_term(s, Wire.hello("greeting"))
 
       assert {:ok,
-              {:welcome, 6, <<5::32, 6::32>>, 1, versions, <<1_048_576::32>>, hello, _nonce, _mac}} =
+              {:welcome, 7, <<5::32, 6::32, 7::32>>, 1, versions, <<1_048_576::32>>, hello,
+               _nonce, _mac}} =
                Wire.recv_term(s)
 
       assert Wire.unpack(versions) == [1, 3]
@@ -1011,7 +1012,7 @@ defmodule Tether.HandshakeTest do
       {:ok, frame} = :gen_tcp.recv(s, 0, 2_000)
       refute frame =~ "relay-sjc-7"
 
-      assert {:hello, <<5::32, 6::32>>, "greeting", versions, <<1_048_576::32>>, _nonce} =
+      assert {:hello, <<5::32, 6::32, 7::32>>, "greeting", versions, <<1_048_576::32>>, _nonce} =
                :erlang.binary_to_term(frame)
 
       welcome =
@@ -1033,7 +1034,7 @@ defmodule Tether.HandshakeTest do
       {:ok, c} = :gen_tcp.accept(fake, 2_000)
       up = Wire.open(real)
 
-      {:ok, {:hello, <<5::32, 6::32>>, name, versions, <<1_048_576::32>>, nonce}} =
+      {:ok, {:hello, <<5::32, 6::32, 7::32>>, name, versions, <<1_048_576::32>>, nonce}} =
         Wire.recv_term(c)
 
       assert Wire.unpack(versions) == [1, 2]
@@ -1045,7 +1046,7 @@ defmodule Tether.HandshakeTest do
       # covers the list it saw, which isn't the one the client sent.
       {:ok, welcome} = :gen_tcp.recv(up, 0, 2_000)
 
-      assert {:welcome, 5, <<5::32, 6::32>>, 1, _, <<1_048_576::32>>, _, _, _} =
+      assert {:welcome, 5, <<5::32, 6::32, 7::32>>, 1, _, <<1_048_576::32>>, _, _, _} =
                :erlang.binary_to_term(welcome)
 
       :ok = :gen_tcp.send(c, welcome)
@@ -1065,13 +1066,13 @@ defmodule Tether.HandshakeTest do
 
       # The welcome with the pick and the server's list rewritten to 1,
       # under the real server's proof of 2 and [1, 2].
-      {:ok, {:welcome, 6, revisions, 2, _versions, <<1_048_576::32>>, their, server_nonce, mac}} =
+      {:ok, {:welcome, 7, revisions, 2, _versions, <<1_048_576::32>>, their, server_nonce, mac}} =
         Wire.recv_term(up)
 
       :ok =
         Wire.send_term(
           c,
-          {:welcome, 6, revisions, 1, Wire.pack([1]), <<1_048_576::32>>, their, server_nonce, mac}
+          {:welcome, 7, revisions, 1, Wire.pack([1]), <<1_048_576::32>>, their, server_nonce, mac}
         )
 
       assert {:error, :closed} = :gen_tcp.recv(c, 0, 1_000)
@@ -1181,7 +1182,8 @@ defmodule Tether.HandshakeTest do
       hello = {:hello, <<5::32>>, "demo", <<1::32, 2::32>>, <<1_048_576::32>>, nonce}
 
       for frame <- encodings(hello) do
-        assert {:ok, {:welcome, 5, <<5::32, 6::32>>, 1, <<1::32>>, <<1_048_576::32>>, _, _, mac}} =
+        assert {:ok,
+                {:welcome, 5, <<5::32, 6::32, 7::32>>, 1, <<1::32>>, <<1_048_576::32>>, _, _, mac}} =
                  answer(port, frame),
                inspect(frame)
 

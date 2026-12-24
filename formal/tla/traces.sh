@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Simulates Casts.tla and Peer.tla with TLC and writes the traces as JSON,
+# Simulates Casts.tla, Peer.tla and Resume.tla with TLC and writes the traces as JSON,
 # for the conformance tests to replay through lib/tether/casts.ex,
-# lib/tether/calls.ex and lib/tether/peer/core.ex
+# lib/tether/calls.ex, lib/tether/peer/core.ex and lib/tether/resume.ex
 # (test/conformance_casts_test.exs, test/conformance_calls_test.exs,
-# test/conformance_core_test.exs).
+# test/conformance_core_test.exs, test/conformance_resume_test.exs).
 #
 #   ./traces.sh            the committed set, into formal/tla/traces/
 #   ./traces.sh DIR SEED   a fresh set with another seed, into DIR
@@ -38,6 +38,7 @@ labelled() {  # labelled MODEL.tla TRACE.tla
 }
 labelled "$here/Casts.tla" "$here/CastsTrace.tla"
 labelled "$here/Peer.tla" "$here/PeerTrace.tla"
+labelled "$here/Resume.tla" "$here/ResumeTrace.tla"
 
 n=0
 set_of() {  # set_of MODEL TRACEMODULE CONFIG TRACES DEPTH DROP
@@ -70,3 +71,5 @@ set_of Casts CastsTrace CastsTraceLose 30 30 "$casts_drop"
 set_of Casts CastsTrace CastsTraceOwn 30 30 "$casts_drop"
 set_of Peer PeerTrace PeerTraceClient 40 30 "$peer_drop"
 set_of Peer PeerTrace PeerTraceServer 40 30 "$peer_drop"
+set_of Resume ResumeTrace ResumeTraceEnds 16 90 "total cuts"
+set_of Resume ResumeTrace ResumeTraceResets 24 60 "total cuts"

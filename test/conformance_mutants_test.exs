@@ -1,7 +1,8 @@
 defmodule Tether.ConformanceMutantsTest do
   @moduledoc """
-  The replays in conformance_casts_test.exs, conformance_calls_test.exs
-  and conformance_core_test.exs have teeth: each copy of the code with one deliberate mistake
+  The replays in conformance_casts_test.exs, conformance_calls_test.exs,
+  conformance_core_test.exs and conformance_resume_test.exs have teeth:
+  each copy of the code with one deliberate mistake
   (`Tether.Conformance.Mutants`) must disagree with the model somewhere.
   """
   use ExUnit.Case, async: true
@@ -23,7 +24,12 @@ defmodule Tether.ConformanceMutantsTest do
         {Mutants.CoreAnswersLate, Conformance.Core, "PeerTrace"},
         {Mutants.CoreRegistersAtReady, Conformance.Core, "PeerTrace"},
         {Mutants.CoreUpAtReady, Conformance.Core, "PeerTrace"},
-        {Mutants.CoreSilentClient, Conformance.Core, "PeerTrace"}
+        {Mutants.CoreSilentClient, Conformance.Core, "PeerTrace"},
+        {Mutants.ResumeFromRead, Conformance.Resume, "ResumeTrace"},
+        {Mutants.ResumeToldLate, Conformance.Resume, "ResumeTrace"},
+        {Mutants.ResumeEndOnce, Conformance.Resume, "ResumeTrace"},
+        {Mutants.ResumeForgetsDone, Conformance.Resume, "ResumeTrace"},
+        {Mutants.ResumeOverEarly, Conformance.Resume, "ResumeTrace"}
       ] do
     test "#{inspect(mutant)} is caught" do
       result =

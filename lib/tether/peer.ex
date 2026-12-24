@@ -154,6 +154,7 @@ defmodule Tether.Peer do
   alias Tether.{Codec, Handler, Handshake, Options, Running, Transport}
   alias Tether.Listener.Budget
   alias Tether.Peer.{Core, Inbox, Writer}
+  alias Tether.Stream.Keepers
   alias Tether.Transport.Frames
 
   # How long a server's TLS handshake may take once accepted.
@@ -474,6 +475,7 @@ defmodule Tether.Peer do
 
   defp effect({:kill_stream_handler, conn, id}, state) do
     case state.stream_pids do
+      %{{^conn, ^id} => :kept} -> Keepers.cancelled(state.opts.keepers, self(), conn, id)
       %{{^conn, ^id} => pid} -> stop_task(state, pid)
       _ -> :ok
     end
@@ -481,11 +483,40 @@ defmodule Tether.Peer do
     state
   end
 
+  # A leg of a stream that outlives its connection (`Tether.Resume`): not
+  # this peer's to run, but its side's keepers' (Tether.Stream.Keepers),
+  # who say to it what a handler would. To this peer it is a stream, and
+  # its window is taken from the budget as any other's is.
+  defp effect({:keep_stream, conn, id, open, window, key, hello}, state) do
+    kept(state, :accept, conn, id, window, %{
+      open: open,
+      key: key,
+      hello: hello,
+      handler: state.core.handler,
+      about: peer(state)
+    })
+  end
+
+  defp effect({:resume_stream, conn, id, window, key, hello}, state),
+    do: kept(state, :resume, conn, id, window, %{key: key, hello: hello})
+
+  defp effect({:streams_up, conn}, state) do
+    if state.opts.keepers, do: Keepers.up(state.opts.keepers, scope(state), self(), conn)
+    state
+  end
+
   # A stream is over: what its window held of the budget is given back.
   defp effect({:stream_gone, conn, id}, state) do
     {held, holding} = Map.pop(state.stream_held, {conn, id}, 0)
     :ok = Budget.give(state.opts.budget, held)
-    %{state | stream_held: holding}
+
+    pids =
+      case state.stream_pids do
+        %{{^conn, ^id} => :kept} -> Map.delete(state.stream_pids, {conn, id})
+        pids -> pids
+      end
+
+    %{state | stream_held: holding, stream_pids: pids}
   end
 
   defp effect({:start_timer, tag, ms}, state),
@@ -969,6 +1000,27 @@ defmodule Tether.Peer do
   def handle_call(:streams, _from, state),
     do: {:reply, {:streams, Core.streams(state.core, now())}, state}
 
+  # Who opens a stream that is to outlive this connection, and with what
+  # (`Tether.Stream.open/3`): asked of them by the caller, not here. A
+  # peer that speaks no such streams, or a side that keeps none, opens it
+  # as any other (`:plain`).
+  def handle_call({:stream_keepers, ms}, _from, state) do
+    case state.core do
+      %{status: :up, revision: revision} when revision >= 7 ->
+        case min(ms, resume_ms(state)) do
+          0 ->
+            {:reply, :plain, state}
+
+          ms ->
+            state = keepers(state)
+            {:reply, {:keepers, state.opts.keepers, keeping(state, state.core.conn, ms)}, state}
+        end
+
+      _ ->
+        {:reply, :plain, state}
+    end
+  end
+
   # A call, a cast or a sync: the core answers it (`{:reply, from, _}`),
   # now or when its answer comes.
   def handle_call(request, from, state),
@@ -1426,25 +1478,84 @@ defmodule Tether.Peer do
       {{:fail, ref, :raised}, {:call, name, :raised, {kind, reason, __STACKTRACE__}}}
   end
 
-  # A handler for a stream the other side opened, as the task runs it:
-  # the open is decoded and checked here, the handler decides, and what
-  # it decided is said to the peer before the stream is used. Accepted,
-  # the stream is run in this same process, which owns it.
+  # ---- streams that outlive a connection (Tether.Stream.Keepers) ----
+
+  defp kept(state, what, conn, id, window, asked) do
+    case Budget.take(state.opts.budget, window) do
+      :ok ->
+        state = keepers(state)
+        asked = state |> keeping(conn, resume_ms(state)) |> Map.merge(asked) |> Map.put(:id, id)
+        Keepers.asked(state.opts.keepers, what, asked)
+
+        %{
+          state
+          | stream_pids: Map.put(state.stream_pids, {conn, id}, :kept),
+            stream_held: Map.put(state.stream_held, {conn, id}, window)
+        }
+
+      {:error, :busy} ->
+        follow(state, {:stream_over_budget, conn, id})
+    end
+  end
+
+  # A listener has its keepers from the start, and its peers are given
+  # them. A client's are its own, from the first stream that needs them.
+  defp keepers(%{opts: %{keepers: nil}} = state) do
+    {:ok, {pid, _id}} =
+      Tether.Peer.Supervisor.start(state.supervisor, Keepers.child_spec({nil, nil}))
+
+    %{state | opts: %{state.opts | keepers: pid}}
+  end
+
+  defp keepers(state), do: state
+
+  defp keeping(state, conn, ms) do
+    %{
+      scope: scope(state),
+      peer: self(),
+      conn: conn,
+      ms: ms,
+      window: state.opts.stream_window_bytes,
+      limit: state.opts.max_streams,
+      budget: state.opts.budget,
+      hibernate_after: state.opts.hibernate_after,
+      meta: Tether.Telemetry.handler_meta(state.core)
+    }
+  end
+
+  # Whose a stream is: the id the client proved, on a listener. A client
+  # has one server, whoever its handshake says that is.
+  defp scope(%{core: %{role: :client}}), do: :server
+  defp scope(%{core: core}), do: {:id, core.id}
+
+  # Without `authenticate:` each connection's id is one of its own, and no
+  # later one can be known to be the same client.
+  defp resume_ms(%{core: %{role: :server, id: id}}) when is_reference(id), do: 0
+  defp resume_ms(state), do: state.opts.stream_resume_ms
+
   defp decide(state, conn, id, open) do
     handler = state.core.handler
     peer = peer(state)
     me = self()
     stream = %Tether.Stream{peer: me, id: id, conn: conn}
+    fn -> decide(handler, open, peer, me, stream) end
+  end
 
-    fn ->
-      case decision(handler, open, peer) do
-        {:accept, fun} ->
-          send(me, {:tether_stream_decided, conn, id, {:accept, self()}})
-          fun.(stream)
+  @doc false
+  # A handler for a stream the other side opened, as its task runs it:
+  # the open is decoded and checked here, the handler decides, and what
+  # it decided is said to `keeper` (the peer, or the stream's own
+  # Tether.Stream.Keeper) before the stream is used. Accepted, the stream
+  # is run in this same process, which owns it.
+  @spec decide(module(), binary(), map(), pid(), Tether.Stream.t()) :: term()
+  def decide(handler, open, peer, keeper, %Tether.Stream{id: id, conn: conn} = stream) do
+    case decision(handler, open, peer) do
+      {:accept, fun} ->
+        send(keeper, {:tether_stream_decided, conn, id, {:accept, self()}})
+        fun.(stream)
 
-        {:refuse, reason} ->
-          send(me, {:tether_stream_decided, conn, id, {:refuse, Codec.encode(reason)}})
-      end
+      {:refuse, reason} ->
+        send(keeper, {:tether_stream_decided, conn, id, {:refuse, Codec.encode(reason)}})
     end
   end
 

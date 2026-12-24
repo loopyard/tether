@@ -204,7 +204,7 @@ defmodule Tether.TlsTest do
           hello: %{id: "node-1"}
         )
 
-      assert_receive {:relayed, {:ok, {:hello, <<5::32, 6::32>>, _, _, _, _}},
+      assert_receive {:relayed, {:ok, {:hello, <<5::32, 6::32, 7::32>>, _, _, _, _}},
                       {:ok, {:welcome, _, _, _, _, _, _, _, _}}, proof},
                      3_000
 

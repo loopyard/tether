@@ -36,8 +36,14 @@ defmodule Tether.Stream do
   `{:tether_stream, stream, {:closed, reason}}`, once.
 
   A stream lives inside one connection and ends with it: calls on it
-  then return `{:error, :disconnected}`. Nothing is resumed on the next
-  connection.
+  then return `{:error, :disconnected}`. One opened with `resume:` waits
+  that long for the same peer to be connected again, and carries on from
+  the last byte the other side took: nothing lost, nothing twice. Its
+  calls wait meanwhile, and its owner is sent `{:tether_stream, stream,
+  :paused}` and then `:resumed`, or `{:closed, :disconnected}` when the
+  time runs out.
+
+      {:ok, stream} = Tether.Stream.open(peer, {:upload, "report.pdf"}, resume: 60_000)
 
   A peer that speaks only revision 5 of the wire has no streams: `open/3`
   is `{:error, :unsupported}` there, and calls and casts work as before.
@@ -51,8 +57,19 @@ defmodule Tether.Stream do
   @enforce_keys [:peer, :id, :conn]
   defstruct [:peer, :id, :conn]
 
-  @typedoc "A stream: its connection's peer, its id there, and which connection."
-  @type t :: %__MODULE__{peer: pid(), id: pos_integer(), conn: pos_integer()}
+  @typedoc "A stream: the process that has it (its connection's peer, unless opened with `resume:`), its id there, and which connection (0 for one opened with `resume:`, which is on no one connection)."
+  @type t :: %__MODULE__{peer: pid(), id: pos_integer(), conn: non_neg_integer()}
+
+  # The longest a stream may be asked to wait: what a timer can.
+  @max_ms 4_294_967_295
+
+  @typedoc """
+  How `open/3` opens a stream: `timeout:`, how long it waits for the other
+  side to decide (5 seconds), and `resume:`, how long the stream waits for
+  its connection to be made again when it ends, in milliseconds (0: it
+  ends with it).
+  """
+  @type option :: {:timeout, timeout()} | {:resume, non_neg_integer()}
 
   # The most a reason (a refusal's, a reset's) may be, as bytes.
   @max_reason 1_024
@@ -66,6 +83,14 @@ defmodule Tether.Stream do
   `open`, plain data. Waits up to `timeout` for the other side's handler
   to decide.
 
+  In place of the timeout, options: `timeout:` (5 seconds), and `resume:`,
+  how many milliseconds the stream waits for its connection to be made
+  again when it ends (0, the default: not at all). The wait is the
+  shortest of that and each side's `stream_resume_ms:`. A peer that
+  speaks no such streams, or a listener without `authenticate:`, which
+  can't tell one peer from another, gives a stream that ends with its
+  connection.
+
   `{:ok, stream}` once it accepted. Otherwise `{:error, reason}`:
   `{:refused, reason}` (the handler's reason, or `:not_understood`,
   `:raised`, `:bad_reply` or `:busy`), `:unsupported` (the other side
@@ -74,13 +99,43 @@ defmodule Tether.Stream do
   and the other side's handler stopped), or `:interrupted` (the
   connection ended first).
   """
-  @spec open(GenServer.server(), term(), timeout()) :: {:ok, t()} | {:error, term()}
-  def open(peer, open, timeout \\ 5_000) do
-    {by, wait} = Tether.deadline(timeout)
+  @spec open(GenServer.server(), term(), timeout() | [option()]) ::
+          {:ok, t()} | {:error, term()}
+  def open(peer, open, timeout \\ 5_000)
+
+  def open(peer, open, opts) when is_list(opts) do
+    opts = Keyword.validate!(opts, timeout: 5_000, resume: 0)
+    {by, wait} = Tether.deadline(opts[:timeout])
+
+    unless is_integer(opts[:resume]) and opts[:resume] in 0..@max_ms do
+      raise ArgumentError,
+            "resume must be how long to wait for a connection to be made again, " <>
+              "a non-negative integer (milliseconds), got: #{inspect(opts[:resume])}"
+    end
 
     case Codec.say(open) do
-      {:ok, bytes} -> peer |> Tether.request({:stream_open, bytes, by}, wait) |> answer()
+      {:ok, bytes} -> open(peer, bytes, opts[:resume], by, wait)
       {:error, reason} -> {:error, {:invalid, reason}}
+    end
+  end
+
+  def open(peer, open, timeout), do: open(peer, open, timeout: timeout)
+
+  defp open(peer, bytes, 0, by, wait),
+    do: peer |> Tether.request({:stream_open, bytes, by}, wait) |> answer()
+
+  # Kept by a process of its own, if both sides can: asked for here, and
+  # not by the peer, which waits on no one. An other side that turns out
+  # to speak no such streams is asked for one as any other.
+  defp open(peer, bytes, ms, by, wait) do
+    with {:keepers, keepers, asked} <- Tether.request(peer, {:stream_keepers, ms}, wait),
+         asked = Map.merge(asked, %{open: bytes, by: by}),
+         answer when answer != {:error, :unsupported} <-
+           Tether.request(keepers, {:open, asked}, wait) do
+      answer(answer)
+    else
+      plain when plain in [:plain, {:error, :unsupported}] -> open(peer, bytes, 0, by, wait)
+      {:error, _reason} = error -> error
     end
   end
 

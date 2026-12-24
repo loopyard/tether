@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Model-checks Peer.tla and Casts.tla with TLC: each config below must
+# Model-checks Peer.tla, Casts.tla and Resume.tla with TLC: each config below must
 # pass, or (a control) must break the property it names. Exits non-zero if
 # any comes out otherwise.
 #
@@ -122,4 +122,20 @@ tlc CastsAckOnReceipt.cfg A2 Casts.tla
 # L5's control: a sender that keeps to the count and not the bytes is
 # closed as overloaded.
 tlc CastsIgnoreBytes.cfg NeverOverloaded Casts.tla
+
+# --- Resume.tla ---
+# A stream that outlives its connection: two bytes each way at most, two
+# cuts, and either side may reset.
+tlc Resume.cfg pass Resume.tla
+# Three bytes and a wider window on one side; no resets, to stay small.
+tlc ResumeWide.cfg pass Resume.tla "Abort"
+tlc ResumeFromRead.cfg Exact Resume.tla
+tlc ResumeLetsGo.cfg Held Resume.tla
+tlc ResumeEndOnce.cfg Ends Resume.tla
+# Two bugs the model found in Tether.Resume before it was released: what
+# was read while a leg was opening was never said, and the sender waited
+# for ever; and a side whose bytes a reset had let go took the next hello
+# as a lie.
+tlc ResumeToldLate.cfg Ends Resume.tla
+tlc ResumeStrict.cfg NeverBroken Resume.tla
 exit $status

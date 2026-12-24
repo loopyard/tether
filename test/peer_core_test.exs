@@ -1140,6 +1140,81 @@ defmodule Tether.PeerCoreTest do
     end
   end
 
+  describe "a stream that outlives its connection (revision 7)" do
+    @key :binary.copy(<<1>>, 16)
+    @resume_hello :binary.copy(<<0>>, 24)
+
+    defp keep(who, bytes \\ Codec.encode(:file), key \\ @key),
+      do: {:request, {who, :tag}, {:stream_keep, bytes, key, @resume_hello, 1_000}, 0}
+
+    defp on7(role, over \\ []), do: %{up(role, over) | revision: 7}
+
+    test "is opened by a frame of its own, and the rest is any stream's" do
+      open = Codec.encode(:file)
+      {core, effects} = go(on7(:client), [keep(:a)])
+      assert [{:keep, 1, ^open, window, @key, @resume_hello}] = sent(effects)
+      {_, effects} = go(core, [data({:accept, 1, 10})])
+      assert [a: {:stream, 1, _conn}] = replies(effects)
+
+      again = {:request, {:b, :tag}, {:stream_resume, open, @key, @resume_hello, 1_000}, 0}
+      {_, effects} = go(core, [again])
+      assert [{:resume, 3, ^window, @key, @resume_hello}] = sent(effects)
+    end
+
+    test "is :unsupported before revision 7, and nothing is sent" do
+      for revision <- [5, 6] do
+        {_, effects} = go(%{up(:client) | revision: revision}, [keep(:a)])
+        assert replies(effects) == [a: {:error, :unsupported}]
+        assert sent(effects) == []
+      end
+    end
+
+    test "one from the other side is for its keepers to decide" do
+      open = Codec.encode(:file)
+      core = on7(:server)
+      conn = core.conn
+
+      {_, effects} = go(core, [data({:keep, 1, open, 10, @key, @resume_hello})])
+
+      assert {:keep_stream, ^conn, 1, ^open, _, @key, @resume_hello} =
+               effect(effects, :keep_stream)
+
+      {core, effects} = go(core, [data({:resume, 1, 10, @key, @resume_hello})])
+      assert {:resume_stream, ^conn, 1, _, @key, @resume_hello} = effect(effects, :resume_stream)
+
+      {_, effects} = go(core, [{:stream_decided, conn, 1, {:refuse, Codec.encode(:gone)}}])
+      assert [{:refuse, 1, _}] = sent(effects)
+    end
+
+    test "either frame closes a connection of revision 6, and so does a key or hello of another size" do
+      open = Codec.encode(:file)
+
+      for {revision, frame} <- [
+            {6, {:keep, 1, open, 10, @key, @resume_hello}},
+            {6, {:resume, 1, 10, @key, @resume_hello}},
+            {7, {:keep, 1, open, 10, "short", @resume_hello}},
+            {7, {:keep, 1, open, 10, @key, "short"}},
+            {7, {:keep, 1, :file, 10, @key, @resume_hello}},
+            {7, {:resume, 1, 10, @key <> "x", @resume_hello}},
+            {7, {:resume, 1, 10, @key, nil}}
+          ] do
+        {_, effects} = go(%{up(:server) | revision: revision}, [data(frame)])
+        assert [_ | _] = ended(effects), "#{inspect(frame)} on #{revision} was taken"
+      end
+    end
+
+    test "those waiting are told when a connection of revision 7 is up, and of no other" do
+      for {revision, told} <- [{5, []}, {6, []}, {7, [:streams_up]}] do
+        done = %{@done | revision: revision}
+        {_, effects} = go(new(:client), [:start, {:connected, done}, {:armed, 0}])
+        assert for({:streams_up, _} <- effects, do: :streams_up) == told
+      end
+    end
+
+    defp effect(effects, name),
+      do: Enum.find(effects, &(is_tuple(&1) and elem(&1, 0) == name))
+  end
+
   describe "liveness" do
     test "each heartbeat is timed again and pings with what was sent and handled" do
       {core, _} = go(up(:client), [cast(:a, {:note, "one"})])

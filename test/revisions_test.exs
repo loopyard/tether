@@ -253,7 +253,7 @@ defmodule Tether.RevisionsTest do
   # bytes, credit, an end and a reset on it, and one refused.
   defp streams(revision, _client, _server) when revision < 6, do: []
 
-  defp streams(_revision, client, server) do
+  defp streams(revision, client, server) do
     open = Codec.encode({:file, "a"})
 
     {client, opened} =
@@ -285,7 +285,25 @@ defmodule Tether.RevisionsTest do
         {:request, {self(), :i}, {:stream_reset, 1, 1, Codec.encode(:enough)}, 0}
       ])
 
-    opened ++ accepted ++ refused ++ sending ++ reading
+    opened ++ accepted ++ refused ++ sending ++ reading ++ kept(revision, client)
+  end
+
+  # Revision 7 on: a stream that is to outlive its connection, and the
+  # next leg of one.
+  defp kept(revision, _client) when revision < 7, do: []
+
+  defp kept(_revision, client) do
+    {key, hello} = {:binary.copy(<<0x55>>, 16), :binary.copy(<<0x66>>, 24)}
+    open = Codec.encode({:file, "a"})
+    client = %{client | streams: Tether.Streams.new(:client, 2, 4)}
+
+    {client, keep} =
+      go(client, [{:request, {self(), :j}, {:stream_keep, open, key, hello, 5_000}, 0}])
+
+    {_client, resume} =
+      go(client, [{:request, {self(), :k}, {:stream_resume, open, key, hello, 5_000}, 0}])
+
+    keep ++ resume
   end
 
   # The first frame of each kind, named by its tag (and `.parts` for one

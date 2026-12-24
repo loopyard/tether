@@ -97,7 +97,7 @@ defmodule Tether.TwoBuildsTest do
     refute_received {:cast, 3}
     assert_receive {:event, [:tether, :refused], %{what: :cast, reason: :undecodable}}
 
-    assert {:ok, %{status: :up, connections: 1, revision: 6}} =
+    assert {:ok, %{status: :up, connections: 1, revision: 7}} =
              remote(peer, "{:ok, info} = Tether.info(:newer); info")
 
     # A hello the older server can't decode is refused at the handshake:
@@ -169,7 +169,7 @@ defmodule Tether.TwoBuildsTest do
     assert {:error, :reply_not_understood} = Tether.call(client, :give)
     assert_receive {:event, [:tether, :refused], %{what: :reply, reason: :undecodable}}, 2_000
     assert {:ok, {:known, 1}} = Tether.call(client, {:known, 1})
-    assert {:ok, %{status: :up, connections: 1, revision: 6}} = Tether.info(client)
+    assert {:ok, %{status: :up, connections: 1, revision: 7}} = Tether.info(client)
 
     # A new cast from the newer server is dropped here, in its turn, and
     # the next is handled: the connection goes on.

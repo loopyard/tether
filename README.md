@@ -194,7 +194,7 @@ File.stream!("sales.csv", 65_536) |> Enum.into(stream)
 :eof = Tether.Stream.recv(stream)
 ```
 
-The last line returns once headquarters has written the whole file and its handler has returned. Neither side holds more than 1 MB of a stream unread, and a fast sender waits for a slow reader. A stream ends with its connection and is not resumed. [Streams](docs/streams.md) covers forwarding a TCP port, resets and limits.
+The last line returns once headquarters has written the whole file and its handler has returned. Neither side holds more than 1 MB of a stream unread, and a fast sender waits for a slow reader. A stream ends with its connection, unless it is opened with `resume:`: then it carries on over the next one from the last byte taken. [Streams](docs/streams.md) covers that, forwarding a TCP port, resets and limits.
 
 ## Calling from Erlang
 

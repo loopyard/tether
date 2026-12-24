@@ -34,6 +34,7 @@ defmodule Tether.LayersTest do
     Tether.Listener.Registry,
     Tether.Outbox,
     Tether.Pace,
+    Tether.Resume,
     Tether.Running,
     Tether.Streams
   ]
@@ -83,6 +84,8 @@ defmodule Tether.LayersTest do
     Tether.Peer.Writer,
     Tether.Stream,
     Tether.Stream.Error,
+    Tether.Stream.Keeper,
+    Tether.Stream.Keepers,
     Enumerable.Tether.Stream,
     Collectable.Tether.Stream,
     Tether.Telemetry,

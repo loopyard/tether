@@ -234,4 +234,66 @@ defmodule Tether.Conformance.Mutants do
 
     def handle(core, event), do: Tether.Peer.Core.handle(core, event)
   end
+
+  # Tether.Resume, but for the functions a mutant has of its own.
+  defmodule ResumeCopy do
+    @moduledoc false
+    defmacro __using__(but: names) do
+      for {name, arity} <- Tether.Resume.__info__(:functions), name not in names do
+        args = Macro.generate_arguments(arity, __MODULE__)
+
+        quote do
+          def unquote(name)(unquote_splicing(args)),
+            do: Tether.Resume.unquote(name)(unquote_splicing(args))
+        end
+      end
+    end
+  end
+
+  defmodule ResumeFromRead do
+    @moduledoc "Sends from what the other side has read, not from what it got: bytes come twice."
+    use ResumeCopy, but: [:link]
+
+    def link(r, <<_got::64, read::64, rest::binary>>),
+      do: Tether.Resume.link(r, <<read::64, read::64, rest::binary>>)
+  end
+
+  defmodule ResumeToldLate do
+    @moduledoc "Takes what was read while a leg was opening as told: the other side waits for ever."
+    use ResumeCopy, but: [:link]
+
+    def link(r, hello) do
+      with {:ok, r} <- Tether.Resume.link(r, hello), do: {:ok, %{r | told: r.read}}
+    end
+  end
+
+  defmodule ResumeEndOnce do
+    @moduledoc "Doesn't say an end again on the next leg: one lost with its connection is never heard."
+    use ResumeCopy, but: [:link]
+
+    def link(r, hello) do
+      with {:ok, next} <- Tether.Resume.link(r, hello), do: {:ok, %{next | said: r.said}}
+    end
+  end
+
+  defmodule ResumeForgetsDone do
+    @moduledoc "Doesn't say again that it has the other side's end or reset."
+    use ResumeCopy, but: [:link]
+
+    def link(r, hello) do
+      with {:ok, r} <- Tether.Resume.link(r, hello), do: {:ok, %{r | owes: []}}
+    end
+  end
+
+  defmodule ResumeOverEarly do
+    @moduledoc "Is over once both have ended, before the other side is known to have it all."
+    use ResumeCopy, but: [:came]
+
+    def came(r, :end) do
+      with {:ok, r} <- Tether.Resume.came(r, :end),
+           do: {:ok, if(r.ended, do: %{r | acked: [:end | r.acked]}, else: r)}
+    end
+
+    def came(r, said), do: Tether.Resume.came(r, said)
+  end
 end
