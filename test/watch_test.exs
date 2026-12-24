@@ -199,20 +199,19 @@ defmodule Tether.WatchTest do
     end
 
     for _ <- 1..30 do
-      case Tether.peers(listener) do
-        [{_, server}] ->
-          downs = Enum.count(told.(), &(&1 == :down))
-          Process.exit(server, :kill)
-          # Until the client has noticed, it still says it is up: wait
-          # for the :down this kill causes, then for it to come back.
-          assert eventually(fn -> Enum.count(told.(), &(&1 == :down)) > downs end)
-
-        [] ->
-          # Up, and its server peer not registered yet (it is once it
-          # has read the client's :here).
-          :ok
+      # Its server peer is registered once it has read the client's :here,
+      # which may be after the client is up; and the one before it may be
+      # listed for a moment after it was killed.
+      alive = fn ->
+        for {_, server} <- Tether.peers(listener), Process.alive?(server), do: server
       end
 
+      assert eventually(fn -> alive.() != [] end)
+      downs = Enum.count(told.(), &(&1 == :down))
+      Enum.each(alive.(), &Process.exit(&1, :kill))
+      # Until the client has noticed, it still says it is up: wait for the
+      # :down this kill causes, then for it to come back.
+      assert eventually(fn -> Enum.count(told.(), &(&1 == :down)) > downs end)
       assert eventually(fn -> up?(client) end)
     end
 

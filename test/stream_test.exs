@@ -38,6 +38,11 @@ defmodule Tether.StreamTest.Handler do
   # Reads once, and returns whatever it was told.
   def handle_stream(:once, _peer), do: {:accept, &Stream.recv/1}
 
+  # Reads to the end, answers, and returns: the stream is over with it.
+  def handle_stream(:answer, _peer) do
+    {:accept, fn stream -> :ok = Stream.send(stream, Enum.into(stream, "")) end}
+  end
+
   # Never looks at its stream again: it goes on until it is told, and what
   # it traps is no reason to end.
   def handle_stream(:deaf, peer) do
@@ -576,11 +581,11 @@ defmodule Tether.StreamTest do
       assert {:ok, _} = Stream.open(c, :once)
     end
 
-    test "streams that end well, one after another, are never refused at the limit" do
+    test "streams that end as their handlers return, one after another, are never refused at the limit" do
       {_l, c, _s} = pair(server: [max_streams: 1])
 
       for _ <- 1..200 do
-        {:ok, stream} = Stream.open(c, :echo)
+        {:ok, stream} = Stream.open(c, :answer)
         :ok = Stream.send(stream, "x")
         :ok = Stream.close(stream)
         assert {:eof, "x"} = read_all(stream)

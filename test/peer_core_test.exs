@@ -1185,7 +1185,14 @@ defmodule Tether.PeerCoreTest do
       {core, conn} = accepted()
 
       {core, effects} =
-        go(core, [data({:end, 1}), {:stream_owner_down, conn, 1, :normal}])
+        go(core, [
+          data({:end, 1}),
+          {:request, {:h, :tag}, {:stream_close, 1, conn}, 0},
+          {:request, {:h, :tag}, {:stream_recv, 1, conn, :infinity}, 0}
+        ])
+
+      # Closed, read to its end, and over.
+      assert core.streams.open == %{}
 
       assert [{:end, 1} | _] =
                for({:send_stream, 1, bytes, _} <- effects, do: :erlang.binary_to_term(bytes))
@@ -1198,6 +1205,17 @@ defmodule Tether.PeerCoreTest do
       refute effect(effects, :kill_stream_handler)
       {core, _} = go(core, [{:stream_handler_down, conn, 1}])
       assert core.streams.left == %{}
+    end
+
+    test "that ends to end its stream frees the place before the end is said" do
+      {core, conn} = accepted()
+      {core, _} = go(core, [data({:end, 1}), {:stream_owner_down, conn, 1, :normal}])
+      assert {:start_stream_handler, _, 3, _, _} = effect(opened(core, 3), :start_stream_handler)
+      # The same for one that crashes: nothing is left to stop.
+      {core, conn} = accepted()
+      {core, effects} = go(core, [{:stream_owner_down, conn, 1, :boom}])
+      refute effect(effects, :start_timer)
+      assert {:start_stream_handler, _, 3, _, _} = effect(opened(core, 3), :start_stream_handler)
     end
 
     test "of a stream that was reset is stopped when the connection ends" do

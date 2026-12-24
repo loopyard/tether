@@ -242,9 +242,10 @@ defmodule Tether.Streams do
       opened_with: nil,
       at: now,
       owner: nil,
-      # This side's handler of it, while that runs, and whether the stream
-      # was reset, by either side.
+      # This side's handler of it and its process, while that runs, and
+      # whether the stream was reset, by either side.
       handler: nil,
+      runs: nil,
       reset?: false,
       # Who waits for the other side's answer (:opening).
       opener: nil,

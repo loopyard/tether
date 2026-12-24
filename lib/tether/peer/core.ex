@@ -1257,6 +1257,14 @@ defmodule Tether.Peer.Core do
   # (`:owner_down`), as does the caller of an open that went before the
   # answer came.
   defp on({:stream_owner_down, conn, id, reason}, %{conn: conn, status: :up} = core) do
+    # A handler that returned has ended, so its place is free before the
+    # other side hears that the stream is over.
+    core =
+      case Streams.which(core.streams, id) do
+        {:open, %{owner: pid, runs: pid}} when pid != nil -> handled(core, id)
+        _ -> core
+      end
+
     case Streams.which(core.streams, id) do
       {:open, %{phase: :opening} = stream} ->
         core
@@ -1300,7 +1308,7 @@ defmodule Tether.Peer.Core do
     case {decision, Streams.which(core.streams, id)} do
       {{:accept, pid}, {:open, %{phase: :deciding} = stream}} when is_pid(pid) ->
         core
-        |> put_stream(id, %{stream | phase: :open, owner: pid})
+        |> put_stream(id, %{stream | phase: :open, owner: pid, runs: pid})
         |> emit({:monitor, owner(core, id), pid})
         |> send_frame({:accept, id, stream.window})
         |> telemetry(:stream_open, [id, stream.open, :accepted])

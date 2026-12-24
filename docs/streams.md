@@ -332,8 +332,10 @@ anything else is `{:refused, :bad_reply}`.
 `max_streams:` while it is open, and after that for as long as this
 side's handler of it still runs, however it ended. So the other side
 never has more handlers running here than it may have streams open. An
-opener whose streams are all taken is refused `:busy`, and can try again
-once a handler has returned.
+opener that finds every place taken is refused `:busy`, and can try again
+once a handler has returned. (A handler that returns to end its stream
+frees the place before the other side reads the end. One that calls
+`close/1` and goes on has it until it returns.)
 
 After a reset, by either side, a handler has 5 seconds to read what had
 come and return. One
