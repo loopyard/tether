@@ -234,7 +234,7 @@ defmodule Tether.SlowLinkTest do
         port: port,
         heartbeat_ms: 60_000,
         dead_after_ms: 120_000,
-        send_timeout: 1_500,
+        send_timeout: 2_000,
         max_frame_bytes: 10_000_000,
         socket: [sndbuf: 65_536]
       )
@@ -246,7 +246,7 @@ defmodule Tether.SlowLinkTest do
     assert :ok = Tether.cast(client, {:note, :binary.copy("x", 8_000_000)})
     assert_receive {:read, _bytes}, 60_000
     took = System.monotonic_time(:millisecond) - started
-    assert took > 3_000, "it was read in #{took} ms: the reader was not slow"
+    assert took > 4_000, "it was read in #{took} ms: the reader was not slow"
     refute_received {:tether, ^ref, _}
     assert Tether.Test.Peers.info(client).status == :up
 
@@ -261,8 +261,10 @@ defmodule Tether.SlowLinkTest do
   # send_timeout; or none of them.
   defp slowly(s, acc, answered \\ 0)
 
+  # Looked through only once it is all there: it is thousands of frames,
+  # and looking at each again after every read would be what is slow.
   defp slowly(s, acc, :none) do
-    if whole?(acc) do
+    if byte_size(acc) > 8_000_000 and whole?(acc) do
       acc
     else
       {:ok, data} = :gen_tcp.recv(s, 0, 30_000)
