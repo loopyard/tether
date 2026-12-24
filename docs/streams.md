@@ -432,10 +432,11 @@ writer                                  reader
 **The sender keeps what it can't be sure of, and no more than a window.**
 A byte is let go when the other side says its application has read it.
 Until then it counts against the window, so a `send/3` past the window
-waits, connected or not, as it does for any stream. Each side holds at
-most a window unread and a window sent: with the default of 1 MB, 2 MB a
-stream on each side, for however long the pause. The window is the
-smaller of the two sides'.
+waits, connected or not, as it does for any stream. While it is paused
+each side holds at most a window unread and a window sent: with the
+default of 1 MB, 2 MB a stream on each side, for however long the pause.
+Connected, the leg has a window of its own besides, as any stream does:
+3 MB. The window is the smaller of the two sides'.
 
 **Who may carry it on.** Only the peer that opened it: the same id, given
 by `authenticate:` after the same handshake, with a key of 16 random
@@ -471,8 +472,10 @@ id as many as `max_streams:`, for the last 1,024 ids.
 
 **Its handler counts.** The stream has its place in `max_streams:` until
 its handler has returned, so a peer that opens and resets in a loop is
-refused `:busy` and never has more handlers running than streams. A
-handler still running after a reset is stopped once a pause's time has
+refused `:busy` and never has more handlers running than streams. The
+kept streams of an id are counted apart from the ordinary ones of its
+connection, so an id that is back while its kept streams still wait can
+have both: up to twice `max_streams:` handlers. A handler still running after a reset is stopped once a pause's time has
 passed (at least 5 seconds); one whose stream ended cleanly runs to its
 own end.
 
@@ -482,6 +485,8 @@ own end.
 | bytes had arrived and were not read | they are read as if nothing had happened |
 | a side calls `close/1` or `reset/2` | it returns `:ok`, and the other side hears on the next leg, after the bytes before it |
 | the owner exits or crashes | as in 7: the other side hears on the next leg |
+| everything had crossed, and only the other side's last word is missing | it is asked for on the next leg; if none comes, or the other side has forgotten the stream, nothing is lost: what came is read, then `:eof` |
+| a side resets the stream when the other knows that everything has crossed | the reset is answered and changes nothing there: a clean end stays one |
 | the connection ends again before both sides have spoken | nothing is lost by it: the next leg starts from the same offsets |
 | the last frames of the connection that ended are read after the next is up | they are let go: a stream never goes back to an older connection, and has one leg on each |
 | the other side comes back as a build that speaks only revision 6 | it can't be asked, so the stream waits out its time and ends |
@@ -497,6 +502,32 @@ the two programs do: a client that restarts has no memory of it, and the
 handler on the other side gives up when the time runs out. A copy that
 must survive that asks the other side how much it has and opens a new
 stream from there.
+
+### Deploy streams that carry on
+
+- **In any order.** Revision 7 speaks to 6, and to 5. `resume:` does
+  something only once both ends run a build that speaks 7; until then the
+  stream opens as an ordinary one and ends with its connection.
+- **Restarting either program ends its streams.** They are held in
+  memory. The end that restarted has none, so the other asks to carry on,
+  is told `:gone`, and its owner `{:closed, :disconnected}`. Deploying a
+  listener does this to every stream it keeps, so a sender that must
+  finish opens another, from what the other side says it has.
+- **Several instances behind one address need the same one each time.**
+  A stream is kept by the listener that took it. A reconnect that a load
+  balancer sends to another instance is told `:gone`. Route by client, or
+  give each instance an address of its own.
+- **Going back to revision 6 leaves paused streams waiting.** An older
+  build can't be asked for them, so the end that still runs the newer one
+  keeps each until its time runs out, then says `:disconnected`. Set
+  `stream_resume_ms:` no longer than you would want that to be.
+- **Count three windows a stream.** Connected, each side holds up to
+  three times `stream_window_bytes:` for each kept stream, and two while
+  it is paused. A listener takes all three from `max_listener_bytes:`,
+  and refuses `:busy` past it: at the defaults (1 MB, 1 GB) that is about
+  340 kept streams across all its clients. An id can have `max_streams:`
+  of them (32), so 96 MB. Lower the window where many clients keep
+  streams.
 
 The rules are data (`Tether.Resume`). A TLA+ model of both sides and
 their legs says that nothing is lost, repeated or left waiting, wherever

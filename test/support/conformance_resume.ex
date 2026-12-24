@@ -40,7 +40,8 @@ defmodule Tether.Conformance.Resume do
   end
 
   defp act(impl, %{"a" => "Accept"}, _before, now, acc) do
-    with {:ok, acc} <- same("Resume.stale?/2", false, impl.stale?(acc.newest, now["n"]), acc),
+    with {:ok, acc} <- same("Resume.over?/1 of a", false, impl.over?(acc.r["a"]), acc),
+         {:ok, acc} <- same("Resume.stale?/2", false, impl.stale?(acc.newest, now["n"]), acc),
          {:ok, acc} <- link(impl, "a", %{acc | newest: now["n"]}) do
       {hello, r} = impl.hello(acc.r["a"])
       {:ok, acc |> put("a", r) |> send_to("o", hello)}
@@ -49,10 +50,21 @@ defmodule Tether.Conformance.Resume do
 
   defp act(impl, %{"a" => "Greeted"}, _before, _now, acc), do: link(impl, "o", acc)
 
-  defp act(impl, %{"a" => a}, _before, _now, acc) when a in ["Close", "Refused"] do
-    with {:ok, acc} <- same("Resume.over?/1 of a", true, impl.over?(acc.r["a"]), acc) do
+  # `a` ends the leg with nothing more to say on it, or refuses one.
+  defp act(impl, %{"a" => "Close"}, _before, _now, acc) do
+    with {:ok, acc} <- same("Resume.over?/1 of a", true, impl.over?(acc.r["a"]), acc),
+         do: same("Resume.next/2 of a", nil, impl.next(acc.r["a"], 1), acc)
+  end
+
+  defp act(impl, %{"a" => "Refused"}, _before, _now, acc) do
+    acc = %{acc | net: %{"o" => "", "a" => ""}}
+    same("Resume.over?/1 of a", true, impl.over?(acc.r["a"]), acc)
+  end
+
+  defp act(impl, %{"a" => "Settled"}, _before, _now, acc) do
+    with {:ok, acc} <- same("what o has yet to read of the leg", "", acc.net["o"], acc) do
       case impl.settled(acc.r["o"]) do
-        {:ok, r} -> {:ok, put(acc, "o", r)}
+        {:ok, r} -> {:ok, put(%{acc | net: %{"o" => "", "a" => ""}}, "o", r)}
         other -> {:error, "Resume.settled/1", {:ok, :_}, other}
       end
     end
@@ -95,8 +107,10 @@ defmodule Tether.Conformance.Resume do
   defp act(impl, %{"a" => "Finish", "side" => s}, _before, _now, acc),
     do: {:ok, put(acc, s, impl.finish(acc.r[s]))}
 
-  defp act(impl, %{"a" => "Abort", "side" => s}, _before, _now, acc),
-    do: {:ok, put(acc, s, impl.abort(acc.r[s], "why"))}
+  defp act(impl, %{"a" => "Abort", "side" => s}, _before, _now, acc) do
+    with {:ok, acc} <- same("Resume.complete?/1", false, impl.complete?(acc.r[s]), acc),
+         do: {:ok, put(acc, s, impl.abort(acc.r[s], "why"))}
+  end
 
   # What is read is the other side's bytes, in order, from the first.
   defp act(impl, %{"a" => "Take", "side" => s}, before, now, acc) do

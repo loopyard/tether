@@ -125,7 +125,8 @@ defmodule Tether.Test.Wire do
 
   Options: `protocol:` (the name to say, "demo" unless given),
   `versions:` (`[1]`), `revisions:` (a real peer's), `first:` (a whole
-  first frame instead), `hello:`, `proof:`, `here:`.
+  first frame instead), `hello:`, `proof:`, `here:`, `socket:` (one that
+  `open/1` gave before).
   """
   def handshake(port, opts \\ []) do
     name = Keyword.get(opts, :protocol, "demo")
@@ -140,7 +141,7 @@ defmodule Tether.Test.Wire do
         )
       end)
 
-    s = open(port)
+    s = Keyword.get_lazy(opts, :socket, fn -> open(port) end)
     :ok = send_term(s, first)
 
     case recv_term(s) do

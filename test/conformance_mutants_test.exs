@@ -31,6 +31,7 @@ defmodule Tether.ConformanceMutantsTest do
         {Mutants.ResumeAnyLeg, Conformance.Resume, "ResumeTrace"},
         {Mutants.ResumeForgetsDone, Conformance.Resume, "ResumeTrace"},
         {Mutants.ResumeEchoes, Conformance.Resume, "ResumeTrace"},
+        {Mutants.ResumeUndone, Conformance.Resume, "ResumeTrace"},
         {Mutants.ResumeOverEarly, Conformance.Resume, "ResumeTrace"}
       ] do
     test "#{inspect(mutant)} is caught" do

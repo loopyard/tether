@@ -692,9 +692,36 @@ defmodule Tether.StreamResumeTest do
       assert {:error, :unsupported} = Stream.open(c, :echo, resume: 30_000)
     end
 
-    test "an other side that comes back older: it waits its time, and ends" do
+    # The same listener, whose next peer speaks revision 6 only, and the
+    # one after it 7 again, as in a rollback that is taken back.
+    test "an other side that is older for a while: the stream waits that out, and goes on" do
       %{client: c, listener: l, proxy: proxy} = pair()
-      {stream, _handler, _} = held(c, 700)
+      {stream, handler, _} = held(c)
+      older(l, [5, 6])
+      Proxy.cut(proxy)
+      assert_receive {:tether_stream, ^stream, :paused}, @wait
+
+      assert eventually(
+               fn -> match?({:ok, %{status: :up, revision: 6}}, Tether.info(c)) end,
+               @wait
+             )
+
+      # The connection is up and in use, and the stream still waits.
+      assert {:ok, :pong} = Tether.call(c, :ping)
+      :ok = Stream.send(stream, "kept")
+      assert %{leg: nil, opening: nil, ended: nil, until: until} = :sys.get_state(stream.peer)
+      assert until > System.monotonic_time(:millisecond)
+      refute_received {:tether_stream, ^stream, _}
+
+      older(l, [5, 6, 7])
+      Proxy.cut(proxy)
+      assert_receive {:tether_stream, ^stream, :resumed}, @wait
+      assert there(handler, &read(&1, 4)) == "kept"
+    end
+
+    test "an other side that comes back older and stays so: it ends when its time does, and not before" do
+      %{client: c, listener: l, proxy: proxy} = pair()
+      {stream, _handler, _} = held(c, 2_000)
       port = Tether.address(l)
       part(%{proxy: proxy})
       Tether.stop(l)
@@ -711,9 +738,16 @@ defmodule Tether.StreamResumeTest do
 
       on_exit(fn -> Tether.stop(older) end)
       older(older, [5, 6])
+      %{until: until} = :sys.get_state(stream.peer)
       rejoin(%{proxy: proxy})
-      assert eventually(fn -> up?(c) end, @wait)
       assert_receive {:tether_stream, ^stream, {:closed, :disconnected}}, @wait
+      assert System.monotonic_time(:millisecond) >= until
+
+      assert eventually(
+               fn -> match?({:ok, %{status: :up, revision: 6}}, Tether.info(c)) end,
+               @wait
+             )
+
       assert {:ok, :pong} = Tether.call(c, :ping)
     end
 
@@ -859,6 +893,49 @@ defmodule Tether.StreamResumeTest do
       pid
     end
 
+    test "a reset after a clean end reaches no owner, and stops no handler" do
+      {port, keepers} = listener()
+      socket = raw(port)
+      keep(socket, 1, 1)
+      assert {:accept, 1, _} = answered(socket, 1)
+      assert_receive {:holding, handler, _}, @wait
+      Wire.send_term(socket, {:bytes, 1, <<0, 2::32, "hi", 2>>})
+      assert there(handler, &read(&1, 2)) == "hi"
+      assert there(handler, &Stream.recv/1) == :eof
+      :ok = there(handler, &Stream.close/1)
+      until(socket, &match?({:bytes, 1, <<2>>}, &1))
+      pid = keeper(keepers)
+      :ok = :sys.suspend(pid)
+      # It has the handler's end, and then thinks again.
+      Wire.send_term(socket, {:bytes, 1, <<4, 3, 0::16>>})
+      :ok = :sys.resume(pid)
+      assert {:end, 1} = until(socket, &(&1 == {:end, 1}))
+      assert %{over: true, lingers: false, r: %{their_reset: nil}} = :sys.get_state(pid)
+      refute_received {:theirs, _}
+      assert there(handler, &Stream.recv/1) == {:error, :closed}
+      assert Process.alive?(handler)
+    end
+
+    # Two connections of one id at once: the newer is the one that took the
+    # id last, whichever dialed first.
+    test "the connection that took the id last carries the stream on, though it dialed first" do
+      {port, _keepers} = listener()
+      # Taken by the listener, and nothing said yet.
+      early = Wire.open(port)
+      # One that dials after it, and is through first.
+      socket = raw(port)
+      keep(socket, 1, 1)
+      assert {:accept, 1, _} = answered(socket, 1)
+      assert_receive {:holding, handler, _}, @wait
+
+      opts = [protocol: "resume", hello: %{"id" => "c"}, socket: early]
+      assert {^early, {:ready, _}} = Wire.handshake(port, opts)
+      resume(early, 1, 1)
+      assert {:accept, 1, _} = answered(early, 1)
+      Wire.send_term(early, {:bytes, 1, <<0, 2::32, "on">>})
+      assert there(handler, &read(&1, 2)) == "on"
+    end
+
     test "an end, a reset or a word said twice on a leg ends the stream" do
       {port, keepers} = listener()
 
@@ -870,7 +947,23 @@ defmodule Tether.StreamResumeTest do
         mref = Process.monitor(handler)
         Wire.send_term(socket, {:bytes, 1, twice})
         assert {:reset, 1, _} = until(socket, &match?({:reset, 1, _}, &1))
+
+        # What the first of two resets ended stays as it ended.
+        if key == 2 do
+          assert_receive {:theirs, {:closed, {:reset, _}}}, @wait
+          refute_received {:theirs, _}
+          send(handler, :return)
+        end
+
         assert_receive {:DOWN, ^mref, _, _, _}, @wait
+
+        # What the other was told, if it lived to pass it on.
+        receive do
+          {:theirs, how} -> assert how == {:closed, :disconnected}
+        after
+          0 -> :ok
+        end
+
         assert eventually(fn -> kept(keepers) == [] end, @wait)
         :gen_tcp.close(socket)
       end
@@ -1094,6 +1187,235 @@ defmodule Tether.StreamResumeTest do
       assert eventually(fn -> map_size(:sys.get_state(keepers).legs) == 1 end)
       Process.exit(pid, :kill)
       assert refused(answered(socket, 1)) == :gone
+    end
+  end
+
+  test "a client's keeper of its streams may die: the next stream has another" do
+    %{client: c, proxy: proxy} = pair()
+    {_stream, _handler, _} = held(c)
+
+    for _ <- 1..3 do
+      keepers = ours(c)
+      ref = Process.monitor(keepers)
+      Process.exit(keepers, :kill)
+      assert_receive {:DOWN, ^ref, _, _, _}, @wait
+      {stream, handler, _} = held(c)
+      assert ours(c) != keepers
+      # And it carries on as any does.
+      Proxy.cut(proxy)
+      assert_receive {:tether_stream, ^stream, :resumed}, @wait
+      :ok = Stream.send(stream, "on")
+      assert there(handler, &read(&1, 2)) == "on"
+    end
+  end
+
+  test "a listener's keeper of its streams may die: they end, and the next is taken" do
+    %{client: c} = pair = pair()
+    {stream, _handler, _} = held(c)
+    keepers = keepers(pair)
+    ref = Process.monitor(keepers)
+    Process.exit(keepers, :kill)
+    assert_receive {:DOWN, ^ref, _, _, _}, @wait
+    # Its handler going is told as a reset, if that is still heard; and if
+    # not, the client dials again and is told there is no such stream.
+    assert_receive {:tether_stream, ^stream, {:closed, why}}, @wait
+    assert why in [:disconnected, {:reset, :owner_down}]
+    # The listener's peers were stopped with it: the client dials again.
+    again = fn -> match?({:ok, _}, Stream.open(c, :hold, resume: 30_000)) end
+    assert eventually(again, @wait)
+    assert keepers(pair) != keepers
+  end
+
+  # A server by hand, for what an honest one says only now and then.
+  describe "everything had crossed when the connection was lost" do
+    # Accepts connections, and does with each what the next of `legs` says.
+    defp by_hand(legs) do
+      {:ok, l} = :gen_tcp.listen(0, [:binary, packet: 4, active: false, ip: {127, 0, 0, 1}])
+
+      spawn_link(fn ->
+        for leg <- legs do
+          {:ok, socket} = :gen_tcp.accept(l)
+          Wire.welcome(socket)
+          Wire.send_term(socket, Wire.ready())
+          leg.(socket)
+        end
+
+        Process.sleep(:infinity)
+      end)
+
+      {:ok, port} = :inet.port(l)
+      port
+    end
+
+    # All that the server has to say, and the client's end answered: all
+    # has crossed, and the connection goes before the server ends the leg.
+    defp first(test) do
+      fn socket ->
+        {:keep, id, _, _, _, _} = until(socket, &match?({:keep, _, _, _, _, _}, &1))
+        Wire.send_term(socket, {:accept, id, @window})
+        Wire.send_term(socket, {:bytes, id, <<0::64, 0::64, @window::32, 30_000::32>>})
+        # The client's end.
+        until(socket, &match?({:bytes, ^id, <<2>>}, &1))
+        Wire.send_term(socket, {:bytes, id, <<0, 5::32, "whole", 2, 4>>})
+        # And its word that it has the server's.
+        until(socket, &match?({:bytes, ^id, <<4>>}, &1))
+        send(test, :crossed)
+        receive do: (:cut -> :gen_tcp.close(socket))
+      end
+    end
+
+    defp resumed(socket) do
+      {:resume, id, _, _, _} = until(socket, &match?({:resume, _, _, _, _}, &1))
+      id
+    end
+
+    # A client's stream, all of it crossed on the first connection, and
+    # what the server does on each connection after it.
+    defp crossed(legs, ms) do
+      test = self()
+      first = first(test)
+      cuts = fn socket -> send(test, {:cuts, self()}) && first.(socket) end
+      c = client(by_hand([cuts | legs]), "c")
+      {:ok, stream} = Stream.open(c, :hold, resume: ms)
+      :ok = Stream.close(stream)
+      assert_receive :crossed, @wait
+      assert_receive {:cuts, server}, @wait
+      assert %{r: %{ms: ^ms} = r} = :sys.get_state(stream.peer)
+      assert Tether.Resume.over?(r)
+      %{client: c, stream: stream, server: server}
+    end
+
+    # Nothing of it is lost, and it ended as it should.
+    defp assert_whole(stream) do
+      assert {:ok, "whole"} = Stream.recv(stream)
+      assert :eof = Stream.recv(stream)
+      assert {:error, :closed} = Stream.recv(stream)
+      refute_received {:tether_stream, ^stream, _}
+    end
+
+    defp over?(stream), do: :sys.get_state(stream.peer).over
+
+    test "and the other side has forgotten it: what came is still read, then :eof" do
+      test = self()
+
+      gone = fn socket ->
+        id = resumed(socket)
+        Wire.send_term(socket, {:refuse, id, Tether.Codec.encode(:gone)})
+        send(test, :told)
+      end
+
+      %{stream: stream, server: server} = crossed([gone], 30_000)
+      send(server, :cut)
+      assert_receive :told, @wait
+      assert eventually(fn -> over?(stream) end)
+      assert_whole(stream)
+    end
+
+    test "and the other side then breaks the rules: the same" do
+      liar = fn socket ->
+        id = resumed(socket)
+        Wire.send_term(socket, {:accept, id, @window})
+        # It never read what it was never sent.
+        Wire.send_term(socket, {:bytes, id, <<9::64, 9::64, @window::32, 30_000::32>>})
+        until(socket, &match?({:reset, ^id, _}, &1))
+      end
+
+      %{stream: stream, server: server} = crossed([liar], 30_000)
+      send(server, :cut)
+      assert eventually(fn -> over?(stream) end)
+      assert_whole(stream)
+    end
+
+    test "and the client is stopped with it unread: its owner is told it is gone" do
+      %{client: c, stream: stream, server: server} = crossed([], 30_000)
+      Tether.stop(c)
+      assert_receive {:tether_stream, ^stream, {:closed, :disconnected}}, @wait
+      send(server, :cut)
+    end
+
+    test "and its time runs out as the next leg waits for the other's hello: it is over, and the hello, late, is no one's" do
+      for asked <- [:opening, :accepted] do
+        test = self()
+
+        slow = fn socket ->
+          id = resumed(socket)
+          if asked == :accepted, do: Wire.send_term(socket, {:accept, id, @window})
+          send(test, {:waiting, self()})
+          receive do: (:go -> :ok)
+          if asked == :opening, do: Wire.send_term(socket, {:accept, id, @window})
+          Wire.send_term(socket, {:bytes, id, <<0::64, 0::64, @window::32, 1_000::32>>})
+          send(test, {:left, until(socket, &match?({:reset, ^id, _}, &1))})
+        end
+
+        %{stream: stream, server: server} = crossed([slow], 1_000)
+        keeper = Process.monitor(stream.peer)
+        send(server, :cut)
+        assert_receive {:waiting, ^server}, @wait
+        # Its time has not run out until this is so.
+        assert eventually(fn -> over?(stream) end, @wait)
+        assert %{leg: nil, opening: nil, until: nil} = :sys.get_state(stream.peer)
+        send(server, :go)
+        # The leg is given back, not left open for ever.
+        assert_receive {:left, {:reset, _, _}}, @wait
+        assert_whole(stream)
+        refute_received {:DOWN, ^keeper, _, _, _}
+      end
+    end
+
+    test "and then it resets the stream: a clean end stays one, and the reset is answered" do
+      test = self()
+
+      late = fn socket ->
+        id = resumed(socket)
+        Wire.send_term(socket, {:accept, id, @window})
+        Wire.send_term(socket, {:bytes, id, <<0::64, 0::64, @window::32, 30_000::32>>})
+        Wire.send_term(socket, {:bytes, id, <<3, 0::16>>})
+        send(test, {:said, until(socket, &answers_reset?(&1, id))})
+        Wire.send_term(socket, {:end, id})
+        until(socket, fn _ -> false end)
+      end
+
+      %{stream: stream, server: server} = crossed([late], 30_000)
+      send(server, :cut)
+      assert_receive {:said, _}, @wait
+      assert eventually(fn -> over?(stream) end)
+      assert_whole(stream)
+    end
+
+    defp answers_reset?({:bytes, id, bytes}, id), do: String.ends_with?(bytes, <<5>>)
+    defp answers_reset?(_frame, _id), do: false
+
+    test "and its owner crashes, or resets it, before the other side has ended the leg: no reset is said" do
+      for how <- [:crash, :reset] do
+        test = self()
+
+        c = client(by_hand([first(test)]), "c")
+
+        {owner, mref} =
+          spawn_monitor(fn ->
+            {:ok, stream} = Stream.open(c, :hold, resume: 30_000)
+            :ok = Stream.close(stream)
+            send(test, {:stream, stream})
+            receive do: (:crash -> exit(:on_purpose))
+          end)
+
+        assert_receive {:stream, stream}, @wait
+        assert_receive :crossed, @wait
+        assert Tether.Resume.over?(:sys.get_state(stream.peer).r)
+
+        if how == :crash do
+          send(owner, :crash)
+          assert_receive {:DOWN, ^mref, _, _, :on_purpose}, @wait
+        else
+          :ok = Stream.reset(stream)
+          assert {:error, :closed} = Stream.recv(stream)
+        end
+
+        state = :sys.get_state(stream.peer)
+        assert state.r.reset == nil
+        assert Tether.Resume.next(state.r, 100) == nil
+        send(owner, :crash)
+      end
     end
   end
 

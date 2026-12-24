@@ -17,7 +17,7 @@ status=0
 only="${1:-}"
 
 # tlc CONFIG EXPECT SPEC [UNREACHABLE]
-#   EXPECT: pass, the invariant that must break, or "temporal" for a
+#   EXPECT: pass, the invariant or action property that must break, or "temporal" for a
 #   temporal property that must break. UNREACHABLE: the actions of SPEC
 #   that this config cannot fire, and why is in the comment above it.
 tlc() {
@@ -37,7 +37,7 @@ tlc() {
     temporal)
       grep -q "Temporal properties were violated" "$log" || { echo "!! $cfg: expected a temporal property to be violated, see $log"; status=1; } ;;
     *)
-      grep -q "Invariant $expect is violated" "$log" || { echo "!! $cfg: expected $expect to be violated, see $log"; status=1; } ;;
+      grep -qE "(Invariant|Action property) $expect is violated" "$log" || { echo "!! $cfg: expected $expect to be violated, see $log"; status=1; } ;;
   esac
 }
 
@@ -145,4 +145,7 @@ tlc ResumeAnyLeg.cfg Exact Resume.tla
 # said again on it was answered already: answered twice, it breaks the
 # rule that nothing is said twice on a leg.
 tlc ResumeOweAgain.cfg NeverBroken Resume.tla
+# What a review found: a reset that crossed the other side's last word
+# undid a clean end.
+tlc ResumeUndone.cfg Stays Resume.tla
 exit $status

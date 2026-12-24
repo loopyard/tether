@@ -843,7 +843,7 @@ The rules:
 - **It sends no byte past `read` + the window**, by the last `read` it
   was told, in a hello or in taken, and holds each byte until it is told
   it was read. So neither side holds more than a window unread and a
-  window sent.
+  window sent, besides the leg's own window.
 - **An end and a reset are said again on every leg** until the other
   side says it has them. Each, and each word that it has them, is said
   once on a leg at most: one the other side has already answered on this
@@ -855,6 +855,10 @@ The rules:
   other's end and been told the other has its own, or once it has said it
   has the other's reset, or been told the other has its own. An opener
   for which it is over but whose leg was cut opens one more, to hear.
+- **Once everything has crossed, that is how it ended.** A side that has
+  the other's end, and was told that the other has its own, answers a
+  reset that comes after with `05` and otherwise lets it go. An opener
+  that is refused `:gone` then has lost nothing.
 
 A `resume` is refused with one of these reasons; the opener takes any it
 doesn't know as `:gone`:

@@ -75,6 +75,9 @@ defmodule Tether.Stream.Keeper do
       asking: nil,
       telling: nil,
       opening: nil,
+      # A leg asked for that is no longer wanted, and its peer: left as
+      # soon as it is there.
+      leaving: nil,
       # A connection known to be up, to open the next leg on; and the
       # newest this side has had a leg on or heard of.
       up: nil,
@@ -138,11 +141,23 @@ defmodule Tether.Stream.Keeper do
   end
 
   # It goes with its connection's owner (a client, a listener): whoever
-  # holds it is told, as when a connection ends.
+  # holds it is told, as when a connection ends, and also when all of it
+  # had come and was not yet read: it goes with this process.
   @impl true
-  def terminate(_reason, %{over: false, ended: nil} = state) do
+  def terminate(_reason, %{ended: nil} = state) do
     if state.first, do: GenServer.reply(state.first, {:error, :interrupted})
-    _ = finish(%{state | first: nil})
+    state = answer_all(%{state | first: nil}, {:error, :disconnected})
+    complete? = Resume.complete?(state.r)
+
+    if (complete? or not state.over) and not (complete? and read_out?(state)),
+      do: tell(state, {:closed, :disconnected})
+
+    unless state.over do
+      if state.leg, do: detach(state)
+      stop_handler(state)
+      Keepers.gone(state.keepers, self())
+    end
+
     :ok
   end
 
@@ -340,10 +355,9 @@ defmodule Tether.Stream.Keeper do
 
   def handle_info({:late, _what}, state), do: {:noreply, state}
 
-  # It was not carried on in time. One that was over for this side, which
-  # waited only to be sure the other knew, is over.
+  # It was not carried on in time.
   def handle_info({:give_up, until}, %{until: until, ended: nil} = state),
-    do: if(Resume.over?(state.r), do: done(conclude(state)), else: done(finish(state)))
+    do: done(finish(state))
 
   def handle_info({:give_up, _until}, state), do: {:noreply, state}
 
@@ -370,7 +384,8 @@ defmodule Tether.Stream.Keeper do
   def handle_info(message, state) do
     with :no_reply <- answered(message, state.asking),
          :no_reply <- answered(message, state.telling),
-         :no_reply <- answered(message, state.opening && elem(state.opening, 0)) do
+         :no_reply <- answered(message, state.opening && elem(state.opening, 0)),
+         :no_reply <- answered(message, state.leaving && elem(state.leaving, 0)) do
       {:noreply, state}
     else
       {request, answer} ->
@@ -380,6 +395,12 @@ defmodule Tether.Stream.Keeper do
 
           request == state.telling ->
             done(told(%{state | telling: nil}, answer))
+
+          state.leaving != nil and request == elem(state.leaving, 0) ->
+            with {:ok, %Tether.Stream{id: id, conn: conn}} <- answer,
+                 do: leave(elem(state.leaving, 1), id, conn)
+
+            {:noreply, %{state | leaving: nil}}
 
           true ->
             {_request, peer, at} = state.opening
@@ -477,9 +498,26 @@ defmodule Tether.Stream.Keeper do
   # Left: nothing more of it is read, and what it was asked is forgotten.
   defp detach(%{leg: leg} = state) do
     Process.demonitor(leg.mref, [:flush])
-    reset = {:stream_reset, leg.id, leg.conn, Codec.encode(:left)}
-    _ = :gen_server.send_request(leg.peer, reset)
+    leave(leg.peer, leg.id, leg.conn)
     %{state | leg: nil, asking: nil, telling: nil}
+  end
+
+  defp leave(peer, id, conn),
+    do: :gen_server.send_request(peer, {:stream_reset, id, conn, Codec.encode(:left)})
+
+  # Neither the leg it has nor one it asked for is wanted any more, nor is
+  # it waited for.
+  defp unlinked(state) do
+    state = if state.leg, do: detach(state), else: state
+    if state.timer, do: Process.cancel_timer(state.timer)
+
+    leaving =
+      case state.opening do
+        {request, peer, _at} -> {request, peer}
+        nil -> state.leaving
+      end
+
+    %{state | opening: nil, leaving: leaving, until: nil, timer: nil}
   end
 
   # The leg ended with its connection.
@@ -516,7 +554,7 @@ defmodule Tether.Stream.Keeper do
     until = now() + state.r.ms
     timer = Process.send_after(self(), {:give_up, until}, state.r.ms)
 
-    unless Resume.over?(state.r) do
+    unless Resume.complete?(state.r) do
       tell(state, :paused)
 
       Telemetry.stream_pause(
@@ -533,7 +571,7 @@ defmodule Tether.Stream.Keeper do
   defp resumed(state) do
     if state.timer, do: Process.cancel_timer(state.timer)
 
-    unless Resume.over?(state.r) do
+    unless Resume.complete?(state.r) do
       tell(state, :resumed)
       paused = state.r.ms - max(state.until - now(), 0)
       Telemetry.stream_resume(state.meta, Codec.named(state.open), side(state), paused)
@@ -586,7 +624,7 @@ defmodule Tether.Stream.Keeper do
   # The leg has ended and its connection has not. If the stream isn't over
   # whoever kept it there has gone.
   defp asked(state, _eof_or_reset),
-    do: if(Resume.over?(state.r), do: left(state), else: broken(state))
+    do: if(Resume.complete?(state.r), do: left(state), else: broken(state))
 
   defp left(state) do
     Process.demonitor(state.leg.mref, [:flush])
@@ -722,10 +760,7 @@ defmodule Tether.Stream.Keeper do
     %{state | over: true}
   end
 
-  defp conclude(state) do
-    if state.timer, do: Process.cancel_timer(state.timer)
-    over(%{state | until: nil, timer: nil})
-  end
+  defp conclude(state), do: state |> unlinked() |> over()
 
   # The sender's bytes, as far as there is room to hold them.
   defp feed(%{sender: {from, bytes, timer}} = state) do
@@ -763,6 +798,10 @@ defmodule Tether.Stream.Keeper do
 
   defp serve(state), do: state
 
+  # Its owner has had all there is, and how it ended.
+  defp read_out?(%{r: r} = state),
+    do: r.unread_bytes == 0 and (state.eof or r.their_reset != nil or r.reset != nil)
+
   defp readable?(%{r: r}),
     do: r.unread_bytes > 0 or r.their_end or r.their_reset != nil or r.reset != nil
 
@@ -788,13 +827,10 @@ defmodule Tether.Stream.Keeper do
   # running): its place is given back, and
   # it stays a while only to say how it ended (Tether.Stream.Keepers).
   defp drained(state) do
-    r = state.r
-
     drained? =
       state.ended != nil or
         (state.over and state.leg == nil and state.handler == nil and
-           (state.owner == nil or
-              (r.unread_bytes == 0 and (state.eof or r.their_reset != nil or r.reset != nil))))
+           (state.owner == nil or read_out?(state)))
 
     cond do
       not drained? ->
@@ -817,13 +853,16 @@ defmodule Tether.Stream.Keeper do
   defp was_reset(state), do: {:error, {:reset, {:said, state.r.their_reset}}}
 
   # Reset by this side: nothing more is read or taken, and the other side
-  # is told after the bytes it was sent before.
+  # is told after the bytes it was sent before. One that is complete has
+  # ended, for both: what is unread is dropped, and nothing said.
   defp reset(%{r: r} = state, reason) do
     state = answer_all(state, {:error, :closed})
 
-    if r.reset != nil or r.their_reset != nil or state.over,
-      do: state,
-      else: %{state | r: Resume.abort(r, reason)}
+    cond do
+      r.reset != nil or r.their_reset != nil -> state
+      Resume.complete?(r) -> %{state | r: Resume.leave(r), eof: true}
+      true -> %{state | r: Resume.abort(r, reason)}
+    end
   end
 
   # As the peer has it for any stream (Tether.Peer.Core): an owner that
@@ -842,7 +881,7 @@ defmodule Tether.Stream.Keeper do
     r = state.r
 
     cond do
-      state.over or r.their_reset != nil or r.reset != nil ->
+      Resume.complete?(r) or r.reset != nil ->
         done(answer_all(state, {:error, :closed}))
 
       not orderly?(reason) ->
@@ -858,18 +897,20 @@ defmodule Tether.Stream.Keeper do
 
   defp orderly?(reason), do: reason in [:normal, :shutdown] or match?({:shutdown, _}, reason)
 
-  # Over as a stream is whose connection ended: everyone told, a handler
-  # stopped, and nothing kept.
+  # There will be no other leg. A stream that was complete has lost nothing
+  # by it, and what came is still there to be read, however the other side
+  # took its leave. Any other is over as a stream is whose connection
+  # ended: everyone told, a handler stopped, and nothing kept.
   defp finish(state) do
-    state = if state.leg, do: detach(state), else: state
-    if state.timer, do: Process.cancel_timer(state.timer)
+    if Resume.complete?(state.r), do: conclude(state), else: cut_off(unlinked(state))
+  end
+
+  defp cut_off(state) do
     state = answer_all(state, {:error, :disconnected})
-    # Everything had crossed: there is nothing to tell its owner.
-    unless Resume.over?(state.r), do: tell(state, {:closed, :disconnected})
+    tell(state, {:closed, :disconnected})
     state = give_up(state)
     Keepers.gone(state.keepers, self())
-    r = Resume.new(state.r.window, state.r.ms)
-    %{state | ended: :disconnected, r: r, timer: nil, until: nil, opening: nil}
+    %{state | ended: :disconnected, r: Resume.new(state.r.window, state.r.ms)}
   end
 
   # Its handler goes with it.

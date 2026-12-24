@@ -272,10 +272,11 @@ defmodule Tether.Peer do
     # tags stands for.
     state = %{
       core: core,
-      # Orders this node's peers by when they started: a client that is
-      # connected again has a later one. With the connection's number it
-      # says which of two connections is the newer.
-      born: System.unique_integer([:monotonic]),
+      # Orders the connections of one id by when each took it, as the
+      # listener says when it registers this one (a client's peer has all
+      # of its connections, and the connection's number orders those):
+      # which of two is the newer, to what outlives them.
+      took: System.unique_integer([:monotonic]),
       opts: opts,
       hello: opts.hello,
       # What this connection's handshake covered, for the one frame after
@@ -335,6 +336,8 @@ defmodule Tether.Peer do
       # Legs of kept streams given up before they were decided on, which
       # their keepers have not yet let go.
       letting_go: 0,
+      # The monitor of a client's keepers, once it has any.
+      keepers_ref: nil,
       stream_held: %{},
       # Events an effect gave rise to, taken once the effects are done;
       # and how the callback that is running is to return.
@@ -518,7 +521,7 @@ defmodule Tether.Peer do
 
   defp effect({:streams_up, conn}, state) do
     if state.opts.keepers,
-      do: Keepers.up(state.opts.keepers, scope(state), self(), {state.born, conn})
+      do: Keepers.up(state.opts.keepers, scope(state), self(), {state.took, conn})
 
     state
   end
@@ -1171,6 +1174,9 @@ defmodule Tether.Peer do
 
   def handle_info(message, state), do: info(message, state)
 
+  defp registered(state, {:ok, took}),
+    do: done(step(%{state | registering: nil, took: took}, {:registered, :ok, now()}))
+
   defp registered(state, result),
     do: done(step(%{state | registering: nil}, {:registered, result, now()}))
 
@@ -1328,6 +1334,9 @@ defmodule Tether.Peer do
     do: done(step(state, :outbox_over))
 
   defp info({:tether_outbox_over, _t}, state), do: {:noreply, state}
+
+  defp info({:DOWN, mref, :process, _pid, _reason}, %{keepers_ref: mref} = state),
+    do: done(keepers_down(state))
 
   # A connector says how it went before it ends, and that is taken first.
   # One still waited for when it ends said nothing, however it ended: dial
@@ -1546,7 +1555,9 @@ defmodule Tether.Peer do
   end
 
   # A listener has its keepers from the start, and its peers are given
-  # them. A client's are its own, from the first stream that needs them.
+  # their name: should they crash, the peers are stopped with them. A
+  # client's are its own, from the first stream that needs them, and
+  # watched (keepers_down/1).
   defp keepers(%{opts: %{keepers: nil}} = state) do
     {:ok, {pid, _id}} =
       Tether.Peer.Supervisor.start(
@@ -1554,17 +1565,28 @@ defmodule Tether.Peer do
         Keepers.child_spec({nil, nil, state.opts.hibernate_after})
       )
 
-    %{state | opts: %{state.opts | keepers: pid}}
+    %{state | keepers_ref: Process.monitor(pid), opts: %{state.opts | keepers: pid}}
   end
 
   defp keepers(state), do: state
+
+  # A client's crashed, and the streams they kept with them. The next one
+  # that needs them starts others. What these had not decided on they never
+  # will, and what they had yet to let go is gone.
+  defp keepers_down(state) do
+    state = %{state | keepers_ref: nil, letting_go: 0, opts: %{state.opts | keepers: nil}}
+    refuse = {:refuse, Codec.encode(:raised)}
+
+    for({{conn, id}, :kept} <- state.stream_pids, do: {:stream_decided, conn, id, refuse})
+    |> Enum.reduce(state, &step(&2, &1))
+  end
 
   defp keeping(state, conn, ms) do
     %{
       scope: scope(state),
       peer: self(),
       conn: conn,
-      at: {state.born, conn},
+      at: {state.took, conn},
       ms: ms,
       window: state.opts.stream_window_bytes,
       limit: state.opts.max_streams,

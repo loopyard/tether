@@ -705,10 +705,10 @@ defmodule Tether.ReplacementTest do
       run = fn -> spawn(fn -> Process.sleep(:infinity) end) end
 
       old = run.()
-      assert :ok = GenServer.call(registrar, {:register, "x", old, "run-a"})
+      assert {:ok, _} = GenServer.call(registrar, {:register, "x", old, "run-a"})
 
       new = run.()
-      assert :ok = GenServer.call(registrar, {:register, "x", new, "run-b"})
+      assert {:ok, _} = GenServer.call(registrar, {:register, "x", new, "run-b"})
 
       assert {:error, :replaced} =
                GenServer.call(registrar, {:register, "x", run.(), "run-a"})
@@ -719,7 +719,7 @@ defmodule Tether.ReplacementTest do
       Process.exit(new, :kill)
       assert eventually(fn -> Tether.whereis(listener, "x") == nil end)
       again = run.()
-      assert :ok = GenServer.call(registrar, {:register, "x", again, "run-b"})
+      assert {:ok, _} = GenServer.call(registrar, {:register, "x", again, "run-b"})
       Process.exit(again, :kill)
       assert eventually(fn -> Tether.whereis(listener, "x") == nil end)
 
@@ -732,7 +732,7 @@ defmodule Tether.ReplacementTest do
 
       # The last going's does.
       send(registrar, {:forget, "x", last})
-      assert :ok = GenServer.call(registrar, {:register, "x", run.(), "run-a"})
+      assert {:ok, _} = GenServer.call(registrar, {:register, "x", run.(), "run-a"})
 
       GenServer.stop(listener)
     end

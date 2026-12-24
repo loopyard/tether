@@ -646,7 +646,10 @@ defmodule Tether.Listener.Registrar do
         {others, admission} = Admission.overtaken(state.admission, pid, id)
         for other <- others, do: send(other, :overtaken)
         state = settled(%{state | admission: admission, registry: registry}, pid)
-        {:reply, :ok, state |> apply_effects(effects) |> index(id)}
+        # Which of an id's connections is the newer, for what outlives them
+        # (Tether.Stream.Keepers): the order in which they took it.
+        at = System.unique_integer([:monotonic])
+        {:reply, {:ok, at}, state |> apply_effects(effects) |> index(id)}
 
       {:error, :replaced, _registry} ->
         {:reply, {:error, :replaced}, settled(state, pid)}

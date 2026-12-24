@@ -302,6 +302,18 @@ defmodule Tether.Conformance.Mutants do
     def came(r, said), do: Tether.Resume.came(r, said)
   end
 
+  defmodule ResumeUndone do
+    @moduledoc "Takes a reset that comes once everything has crossed."
+    use ResumeCopy, but: [:came]
+
+    def came(r, {:reset, reason} = said) do
+      with {:ok, r} <- Tether.Resume.came(r, said),
+           do: {:ok, %{r | their_reset: r.their_reset || reason}}
+    end
+
+    def came(r, said), do: Tether.Resume.came(r, said)
+  end
+
   defmodule ResumeOverEarly do
     @moduledoc "Is over once both have ended, before the other side is known to have it all."
     use ResumeCopy, but: [:came]

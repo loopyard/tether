@@ -89,7 +89,7 @@ defmodule Tether.ResumeTest do
   end
 
   defp step(p, {:reset, s}) do
-    if p.r[s].reset != nil or p.r[s].their_reset != nil or Resume.over?(p.r[s]),
+    if p.r[s].reset != nil or p.r[s].their_reset != nil or Resume.complete?(p.r[s]),
       do: p,
       else: update_in(p.r[s], &Resume.abort(&1, "why"))
   end
@@ -202,6 +202,13 @@ defmodule Tether.ResumeTest do
     end
   end
 
+  # A side on its first leg, with nothing said yet.
+  defp linked do
+    {hello, _} = Resume.hello(Resume.new(100, 1_000))
+    {:ok, r} = Resume.link(Resume.new(100, 1_000), hello)
+    r
+  end
+
   test "bytes past the window are refused, and what was read meanwhile makes room" do
     {:ok, r} = Resume.link(Resume.new(4, 1_000), <<0::64, 0::64, 4::32, 1_000::32>>)
     {:ok, r} = Resume.came(r, {:bytes, "abc"})
@@ -234,6 +241,26 @@ defmodule Tether.ResumeTest do
     refute Resume.over?(r)
     {:ok, r} = Resume.settled(r)
     assert Resume.over?(r)
+  end
+
+  test "a reset that comes once everything has crossed is answered, and changes nothing" do
+    r = linked()
+    {:ok, r} = Resume.came(r, {:bytes, "all"})
+    {:ok, r} = Resume.came(r, :end)
+    {{:done, :end}, r} = Resume.next(r, 100)
+    {:end, r} = Resume.next(Resume.finish(r), 100)
+    refute Resume.complete?(r)
+    {:ok, r} = Resume.came(r, {:done, :end})
+    assert Resume.complete?(r) and Resume.over?(r)
+
+    {:ok, r} = Resume.came(r, {:reset, "late"})
+    assert r.their_reset == nil
+    assert Resume.complete?(r) and not Resume.over?(r)
+    assert {{:done, :reset}, r} = Resume.next(r, 100)
+    assert Resume.over?(r)
+    assert {"all", _} = Resume.take(r)
+    # And twice on a leg is still no honest side's.
+    assert {:error, :broken} = Resume.came(r, {:reset, "late"})
   end
 
   test "a hello that can't be true is refused" do

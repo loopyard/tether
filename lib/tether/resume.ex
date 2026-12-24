@@ -16,15 +16,18 @@ defmodule Tether.Resume do
   # `got` is exact: what was on its way when the last leg ended never
   # arrives, since no one reads that leg any more.
   #
-  # The window bounds what each side holds twice over: it holds at most
-  # `window` bytes got and unread, and at most `window` bytes sent that
-  # the other side has not said were read. Both sides use the smaller of
-  # their two windows.
+  # What a side holds here is bounded: at most `window` bytes got and not
+  # read, and at most `window` bytes sent that the other side has not said
+  # were read, the smaller of the two sides' windows both times. (The leg
+  # has a window of its own, held by its peer while there is a connection:
+  # not here.)
   #
   # An end (`close/1`) and a reset are said again on each leg until the
   # other side says it has them (`{:done, _}`), so neither is lost with
-  # the leg it was said on. A stream is over (`over?/1`) for a side when
-  # nothing the other side could still want is held here.
+  # the leg it was said on. A stream is complete (`complete?/1`) for a side
+  # that knows everything has crossed, both ways, and over (`over?/1`) once
+  # it has also said so on the leg it is on. What is said after it was
+  # complete changes nothing: a reset then would undo a clean end.
   #
   # ## On the wire, inside a leg (docs/wire.md)
   #
@@ -216,7 +219,7 @@ defmodule Tether.Resume do
   the other side sent and no one read is dropped, and so is what comes.
   """
   @spec abort(t(), binary()) :: t()
-  def abort(r, reason), do: %{r | reset: reason, unread: "", unread_bytes: 0, read: r.got}
+  def abort(r, reason), do: leave(%{r | reset: reason})
 
   @doc """
   What to say next on this leg, at most `most` bytes of the stream in it:
@@ -303,10 +306,13 @@ defmodule Tether.Resume do
     with {:ok, r} <- hear(r, :end), do: {:ok, owe(%{r | their_end: true}, :end)}
   end
 
+  # One that comes when both have the other's end was sent by a side that
+  # hadn't heard so: it is told that it came, and nothing is undone.
   def came(r, {:reset, reason}) do
     with {:ok, r} <- hear(r, :reset) do
-      r = owe(%{r | their_reset: r.their_reset || reason}, :reset)
-      {:ok, let_go(r, r.taken_in)}
+      if complete?(r),
+        do: {:ok, owe(r, :reset)},
+        else: {:ok, let_go(owe(%{r | their_reset: reason}, :reset), r.taken_in)}
     end
   end
 
@@ -379,20 +385,28 @@ defmodule Tether.Resume do
   def held(r), do: r.taken_in - r.held_from
 
   @doc """
-  Whether the other side can want nothing more of this one: each has the
-  other's end and has said so, or one of them has the other's reset.
+  Whether everything has crossed, and this side knows: each has the
+  other's end, or one of them the other's reset. The other side may not
+  know yet.
   """
-  @spec over?(t()) :: boolean()
-  def over?(r) do
-    r.owes == [] and
-      (r.their_reset != nil or :lists.member(:reset, r.acked) or
-         (r.their_end and :lists.member(:end, r.acked)))
+  @spec complete?(t()) :: boolean()
+  def complete?(r) do
+    r.their_reset != nil or :lists.member(:reset, r.acked) or
+      (r.their_end and :lists.member(:end, r.acked))
   end
+
+  @doc "Whether it is complete, and the other side has been told so on this leg."
+  @spec over?(t()) :: boolean()
+  def over?(r), do: r.owes == [] and complete?(r)
+
+  @doc "What came and was not read is dropped: no one will."
+  @spec leave(t()) :: t()
+  def leave(r), do: %{r | unread: "", unread_bytes: 0, read: r.got}
 
   @doc """
   The other side says it is over, by ending the leg or by having forgotten
-  the stream: so it has all that this side sent, and this side all of its. `{:error, :broken}` if
-  this side has not ended it either way.
+  the stream: so it has all that this side sent, and this side all of its.
+  `{:error, :broken}` if this side has not ended it either way.
   """
   @spec settled(t()) :: {:ok, t()} | {:error, :broken}
   def settled(r) do
