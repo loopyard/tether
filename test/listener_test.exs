@@ -183,16 +183,17 @@ defmodule Tether.ListenerTest do
   end
 
   describe "what it is" do
-    test "a listener is a Supervisor of its registry, its peers and its acceptor, in that order" do
+    test "a listener is a Supervisor of its registry, its kept streams, its peers and its acceptor, in that order" do
       {l, _port} = start_listener()
 
       assert [
                {_, registrar, :worker, _},
+               {_, keepers, :worker, _},
                {_, peers, :supervisor, _},
                {_, acceptor, :worker, _}
              ] = Enum.reverse(Supervisor.which_children(l))
 
-      assert Enum.all?([registrar, peers, acceptor], &is_pid/1)
+      assert Enum.all?([registrar, keepers, peers, acceptor], &is_pid/1)
       GenServer.stop(l)
     end
 

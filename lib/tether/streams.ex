@@ -183,7 +183,9 @@ defmodule Tether.Streams do
       room: window,
       credit: credit,
       read: 0,
-      unread: [],
+      # One binary, appended to: a frame may carry one byte, and a list
+      # of a window of those would be many windows.
+      unread: "",
       unread_bytes: 0,
       # The other side's direction: :open, :ended (its end came) or
       # :done (and was read). And its reset, if one came.
@@ -215,7 +217,7 @@ defmodule Tether.Streams do
        %{
          stream
          | room: stream.room - n,
-           unread: [stream.unread, bytes],
+           unread: <<stream.unread::binary, bytes::binary>>,
            unread_bytes: stream.unread_bytes + n,
            bytes_in: stream.bytes_in + n
        }}
@@ -231,7 +233,7 @@ defmodule Tether.Streams do
   def take(stream) do
     taken = stream.unread
     read = stream.read + stream.unread_bytes
-    stream = %{stream | unread: [], unread_bytes: 0}
+    stream = %{stream | unread: "", unread_bytes: 0}
 
     if read >= max(1, div(stream.window, 2)),
       do: {taken, %{stream | read: 0, room: stream.room + read}, read},

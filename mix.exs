@@ -69,7 +69,10 @@ defmodule Tether.MixProject do
           "Tether.Pace",
           "Tether.Peer",
           "Tether.Peer.Core",
+          "Tether.Resume",
           "Tether.Running",
+          "Tether.Stream.Keeper",
+          "Tether.Stream.Keepers",
           "Tether.Streams",
           "Tether.Transport.Memory",
           "Tether.Watch"

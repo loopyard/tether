@@ -66,7 +66,7 @@ defmodule Tether.ReconnectTest do
 
     with {:ok, s} <- :ssl.handshake(s, 2_000),
          {:ok, frame} <- :ssl.recv(s, 0, 2_000),
-         {:hello, <<5::32, 6::32>>, _name, versions, <<1_048_576::32>>, _nonce} =
+         {:hello, <<5::32, 6::32, 7::32>>, _name, versions, <<1_048_576::32>>, _nonce} =
            :erlang.binary_to_term(frame),
          welcome =
            {:welcome, 5, <<5::32>>, versions |> Wire.unpack() |> List.last(), versions,

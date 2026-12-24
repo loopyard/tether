@@ -170,7 +170,8 @@ defmodule Tether.VersionsTest do
       :ok = Wire.send_term(s, Wire.hello(name, [2]))
 
       assert {:ok,
-              {:welcome, 6, <<5::32, 6::32>>, 2, versions, <<1_048_576::32>>, _hello, _nonce, nil}} =
+              {:welcome, 7, <<5::32, 6::32, 7::32>>, 2, versions, <<1_048_576::32>>, _hello,
+               _nonce, nil}} =
                Wire.recv_term(s)
 
       assert Wire.unpack(versions) == [1, 2]
@@ -296,7 +297,7 @@ defmodule Tether.VersionsTest do
         spawn_link(fn ->
           {:ok, s} = :gen_tcp.accept(l)
 
-          {:ok, {:hello, <<5::32, 6::32>>, _name, said, <<1_048_576::32>>, _nonce}} =
+          {:ok, {:hello, <<5::32, 6::32, 7::32>>, _name, said, <<1_048_576::32>>, _nonce}} =
             Wire.recv_term(s, 5_000)
 
           welcome =
@@ -381,7 +382,9 @@ defmodule Tether.VersionsTest do
 
       for {pick, theirs} <- [{1, [1, 2]}, {3, [1, 2, 3]}, {2, [1]}] do
         {:ok, s} = :gen_tcp.accept(fake, 2_000)
-        {:ok, {:hello, <<5::32, 6::32>>, "demo", _, <<1_048_576::32>>, _}} = Wire.recv_term(s)
+
+        {:ok, {:hello, <<5::32, 6::32, 7::32>>, "demo", _, <<1_048_576::32>>, _}} =
+          Wire.recv_term(s)
 
         welcome =
           {:welcome, 5, <<5::32>>, pick, Wire.pack(theirs), <<1_048_576::32>>,
@@ -400,14 +403,14 @@ defmodule Tether.VersionsTest do
       {:ok, port} = :inet.port(l)
       test = self()
 
-      # A server of a later build, by hand: it speaks revision 7 alone,
+      # A server of a later build, by hand: it speaks revision 8 alone,
       # and says so to every dial.
       server =
         spawn_link(fn ->
           for n <- 1..3 do
             {:ok, s} = :gen_tcp.accept(l)
-            {:ok, {:hello, <<5::32, 6::32>>, "wire", _, _, _}} = Wire.recv_term(s, 5_000)
-            :ok = Wire.send_term(s, {:refused, :handshake, Wire.pack([7])})
+            {:ok, {:hello, <<5::32, 6::32, 7::32>>, "wire", _, _, _}} = Wire.recv_term(s, 5_000)
+            :ok = Wire.send_term(s, {:refused, :handshake, Wire.pack([8])})
             send(test, {:refused, n})
           end
         end)
@@ -431,7 +434,7 @@ defmodule Tether.VersionsTest do
         end)
 
       said =
-        "no handshake revision in common: this side speaks 5, 6, the server speaks 7. " <>
+        "no handshake revision in common: this side speaks 5, 6, 7, the server speaks 8. " <>
           "This side is the older: upgrade it"
 
       assert [_, _] = String.split(log, said), "said once, in: #{log}"
