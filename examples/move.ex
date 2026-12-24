@@ -6,7 +6,8 @@
 # A laptop dials a studio's machine. Three things cross:
 #
 #   a call     {:plan, part, files, bytes}      may this come, and is there room?
-#   a stream   {:move, part}                    the folder, packed
+#   a stream   {:move, part}                    the folder, packed; it waits
+#                                               out a short cut and carries on
 #   a cast     {:verdict, part, verdict}        placed, or not and why
 #
 # and a second call, {:placed?, part, sha}, for the one moment the laptop
@@ -376,7 +377,8 @@ defmodule Move.Studio do
 
     * `:root`, the folder parts are placed in;
     * `:max_bytes`, the most one part may hold;
-    * `:unpacks`, a `Task.Supervisor` of the application's own.
+    * `:unpacks`, a `Task.Supervisor` of the application's own;
+    * `:listener`, the listener's name, to reach a laptop by its id.
 
   A part is unpacked into a hidden folder beside where it goes, on the
   same disk, and renamed into place only when all of it came and its end
@@ -388,8 +390,10 @@ defmodule Move.Studio do
   alias Move.{Folder, Pack}
   alias Tether.Stream
 
-  # How long a pack may say nothing before it is given up.
-  @quiet 30_000
+  # How long a pack may say nothing before it is given up: longer than a
+  # stream waits for its connection to be made again (`stream_resume_ms:`,
+  # 60 seconds), or a pause would be taken for a sender that stopped.
+  @quiet 90_000
 
   @impl true
   def handle_call({:plan, part, files, bytes}, peer)
@@ -454,10 +458,12 @@ defmodule Move.Studio do
         File.rm_rf(hidden)
       end
 
-    # A sender still sending is stopped; one that has finished reads `:eof`
-    # after the verdict, since the cast is on the wire before the end.
+    # A sender still sending is stopped by the reset. The verdict goes to
+    # the laptop's connection as it is now, found by its id: the one the
+    # stream was opened on may be gone, and the stream carried on.
     with {:not_placed, why} <- verdict, do: Stream.reset(stream, why)
-    Tether.cast(peer.pid, {:verdict, part, verdict})
+    laptop = {:via, Tether.Listener, {peer.assigns.listener, peer.id}}
+    Tether.cast(laptop, {:verdict, part, verdict})
   end
 
   # The receipt first, then one rename: a folder is never in place
@@ -529,24 +535,30 @@ defmodule Move do
     * `{:error, {:refused, why}}`: the plan was turned down (`:taken`,
       `:too_big`, `:bad_name`). Nothing was sent.
     * `{:error, :disconnected}`: the link went before the end of the pack
-      left. Nothing is in place. Move it again.
+      left, and stayed away longer than `resume:`. Nothing is in place.
+      Move it again.
     * `{:error, {:not_placed, why}}`: the other side says it placed
       nothing, and why.
     * `{:error, :cancelled}`, `{:error, {:changed, name}}`,
       `{:error, :timeout}`: this side stopped it. Nothing is in place.
-    * `{:error, {:unknown, sha}}`: the whole pack left and no verdict
-      came. Ask with `placed?/3` before moving it again.
+    * `{:error, {:unknown, sha}}`: the whole pack left, no verdict came,
+      and the other side could not be asked. Ask with `placed?/3` before
+      moving it again.
 
-  `timeout:` is how long a send may wait for the other side to read, and
-  how long the verdict may take (60 seconds).
+  `resume:` is how long the stream waits for a connection that ended to
+  be made again, and then carries on from the last byte the other side
+  took (60 seconds; 0 ends it with its connection). `timeout:` is how
+  long a send may wait for the other side to read, and how long the
+  verdict may take (60 seconds).
   """
   def push(peer, folder, part, opts \\ []) do
     timeout = Keyword.get(opts, :timeout, 60_000)
+    resume = Keyword.get(opts, :resume, 60_000)
     %{files: files, bytes: bytes} = Folder.survey(folder)
 
     with {:ok, :ready} <- Tether.call(peer, {:plan, part, files, bytes}),
-         {:ok, stream} <- Stream.open(peer, {:move, part}) do
-      result = carry(stream, folder, part, timeout)
+         {:ok, stream} <- Stream.open(peer, {:move, part}, resume: resume) do
+      result = carry(peer, stream, folder, part, timeout)
       forget(stream)
       result
     else
@@ -568,10 +580,11 @@ defmodule Move do
     end
   end
 
-  defp carry(stream, folder, part, timeout) do
+  defp carry(peer, stream, folder, part, timeout) do
     # Between two pieces, a look for a cancel. `send/3` waits while the
     # other side has a window unread, so this reads the disk no faster
-    # than the other side writes its own.
+    # than the other side writes its own. It waits too while the
+    # connection is being made again, and then goes on.
     out = fn bytes ->
       receive do
         {:cancel, ^part} -> {:error, :cancelled}
@@ -582,15 +595,15 @@ defmodule Move do
 
     case Folder.pack(folder, out) do
       {:ok, sent, tail} ->
-        finish(stream, part, sent, tail, timeout)
+        finish(peer, stream, part, sent, tail, timeout)
 
       # The end of the pack never left, so nothing can be in place.
       {:error, :disconnected} ->
         {:error, :disconnected}
 
-      # The other side stopped it, and says why in its verdict.
-      {:error, {:reset, _why}} ->
-        verdict(part, nil) || {:error, {:not_placed, :reset}}
+      # The other side stopped it, and says why.
+      {:error, {:reset, why}} ->
+        verdict(part, nil) || {:error, {:not_placed, if(is_atom(why), do: why, else: :reset)}}
 
       # This side stopped it: a cancel, a file that changed, a send that
       # waited too long. The reset tells the other side to let go.
@@ -601,17 +614,17 @@ defmodule Move do
     end
   end
 
-  # From here the other side may have all of it. Its end of the stream
-  # closes after its verdict is on the wire, so `:eof` means the verdict
-  # is here, and a link that died says so in place of a wait.
-  defp finish(stream, part, sent, tail, timeout) do
+  # From here the other side may have all of it. It ends its side of the
+  # stream cleanly only after it placed the folder and said so, and
+  # resets it otherwise, so the stream's end says when to stop waiting.
+  defp finish(peer, stream, part, sent, tail, timeout) do
     unknown = {:error, {:unknown, sent.sha}}
 
     with :ok <- Stream.send(stream, tail, timeout),
          :ok <- Stream.close(stream) do
       case Stream.recv(stream, timeout) do
-        :eof -> verdict(part, sent) || unknown
-        {:error, {:reset, _why}} -> verdict(part, sent) || unknown
+        :eof -> verdict(part, sent) || ask(peer, part, sent)
+        {:error, {:reset, _why}} -> verdict(part, sent) || ask(peer, part, sent)
         _other -> unknown
       end
     else
@@ -629,11 +642,22 @@ defmodule Move do
     end
   end
 
-  # A stream that ended badly tells its owner once, unasked. It has been
-  # heard of already, by what `send/3` or `recv/2` returned.
+  # The stream ended and no verdict came: it was said on a connection
+  # that died. The folder is there to be asked about.
+  defp ask(peer, part, sent) do
+    case placed?(peer, part, sent.sha) do
+      {:ok, true} -> {:ok, sent}
+      {:ok, false} -> {:error, {:not_placed, :unsaid}}
+      {:error, _why} -> {:error, {:unknown, sent.sha}}
+    end
+  end
+
+  # What a stream tells its owner unasked: that it paused and carried
+  # on, or ended badly. Each has been heard of already, by what `send/3`
+  # or `recv/2` did.
   defp forget(stream) do
     receive do
-      {:tether_stream, ^stream, _closed} -> :ok
+      {:tether_stream, ^stream, _told} -> forget(stream)
     after
       0 -> :ok
     end

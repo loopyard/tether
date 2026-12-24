@@ -15,6 +15,9 @@ defmodule Tether.MoveExampleTest.Link do
                                     # more goes up, until the next cut
       Link.deaf_after(link, bytes)  # once `bytes` more have gone up, nothing
                                     # comes down, until the next cut
+      Link.down(link)               # a cut, and nobody gets through until
+      Link.up(link)
+      Link.went_up(link)            # the bytes passed up so far
 
   "Up" is from the side that dialed. A connection made after a cut passes
   untouched.
@@ -25,6 +28,9 @@ defmodule Tether.MoveExampleTest.Link do
   def port(link), do: GenServer.call(link, :port)
   def cut(link), do: GenServer.call(link, :cut)
   def mute_after(link, bytes), do: GenServer.call(link, {:after, :mute_after, bytes})
+  def down(link), do: GenServer.call(link, :down)
+  def up(link), do: GenServer.call(link, :up)
+  def went_up(link), do: GenServer.call(link, :went_up)
   def deaf_after(link, bytes), do: GenServer.call(link, {:after, :deaf_after, bytes})
 
   @impl true
@@ -44,7 +50,9 @@ defmodule Tether.MoveExampleTest.Link do
        mute_after: nil,
        mute: false,
        deaf_after: nil,
-       deaf: false
+       deaf: false,
+       closed: false,
+       went_up: 0
      }}
   end
 
@@ -63,11 +71,19 @@ defmodule Tether.MoveExampleTest.Link do
   @impl true
   def handle_call(:port, _from, state), do: {:reply, :inet.port(state.listen) |> elem(1), state}
   def handle_call(:cut, _from, state), do: {:reply, :ok, cut_now(state)}
+  def handle_call(:down, _from, state), do: {:reply, :ok, %{cut_now(state) | closed: true}}
+  def handle_call(:up, _from, state), do: {:reply, :ok, %{state | closed: false}}
+  def handle_call(:went_up, _from, state), do: {:reply, state.went_up, state}
 
   def handle_call({:after, what, bytes}, _from, state),
     do: {:reply, :ok, %{state | what => bytes}}
 
   @impl true
+  def handle_info({:accepted, client}, %{closed: true} = state) do
+    :gen_tcp.close(client)
+    {:noreply, state}
+  end
+
   def handle_info({:accepted, client}, state) do
     case :gen_tcp.connect(~c"127.0.0.1", state.to, [:binary, active: :once]) do
       {:ok, server} ->
@@ -93,8 +109,9 @@ defmodule Tether.MoveExampleTest.Link do
       %{up: %{^from => to}, mute: false} ->
         :gen_tcp.send(to, bytes)
 
-        {:noreply,
-         state |> went_up(:deaf_after, byte_size(bytes)) |> went_up(:mute_after, byte_size(bytes))}
+        n = byte_size(bytes)
+        state = %{state | went_up: state.went_up + n}
+        {:noreply, state |> went_up(:deaf_after, n) |> went_up(:mute_after, n)}
 
       %{down: %{^from => to}, deaf: false} ->
         :gen_tcp.send(to, bytes)
@@ -137,9 +154,10 @@ end
 defmodule Tether.MoveExampleTest do
   @moduledoc """
   examples/move.ex, as docs/moving-a-folder.md tells it: a folder moves
-  between two Tether peers over TLS on loopback and arrives whole, and
-  when the link is cut, the plan refused or the move cancelled, the
-  receiving side's folder is as it was.
+  between two Tether peers over TLS on loopback and arrives whole. A
+  link cut for a moment is carried on over; and when it stays away, the
+  plan is refused or the move cancelled, the receiving side's folder is
+  as it was.
   """
   use ExUnit.Case, async: true
   @moduletag :capture_log
@@ -151,6 +169,10 @@ defmodule Tether.MoveExampleTest do
 
   @secret :crypto.strong_rand_bytes(32)
 
+  # How long a test waits for the thing it waits for, on a machine busy
+  # with every other test: none of these is a time anything should take.
+  @wait 30_000
+
   # A studio listening over TLS, and a laptop that dials it through a
   # `Link`. The test is the laptop's mover. Gives the laptop's client, the
   # link, and the folder the studio places parts in.
@@ -158,15 +180,18 @@ defmodule Tether.MoveExampleTest do
     root = Path.join(private_dir(), "studio")
     File.mkdir_p!(root)
     unpacks = start_supervised!(Task.Supervisor)
+    name = :"studio-#{System.unique_integer([:positive])}"
 
     assigns = %{
       root: root,
       max_bytes: Keyword.get(opts, :max_bytes, 64_000_000),
-      unpacks: unpacks
+      unpacks: unpacks,
+      listener: name
     }
 
     {:ok, studio} =
       Tether.listen(
+        name: name,
         protocol: "move",
         handler: Move.Studio,
         transport: :tls,
@@ -196,7 +221,7 @@ defmodule Tether.MoveExampleTest do
       )
 
     on_exit(fn -> Tether.stop(laptop) end)
-    wait_up(laptop)
+    wait_up(laptop, @wait)
     assert {:ok, %{link: :tls}} = Tether.info(laptop)
     {laptop, link, root}
   end
@@ -299,71 +324,135 @@ defmodule Tether.MoveExampleTest do
       assert {:ok, stream} = Tether.Stream.open(laptop, {:move, "album"})
       _ = Folder.pack(folder, &Tether.Stream.send(stream, &1))
       assert_receive {:verdict, "album", {:not_placed, :too_big}}, 5_000
-      assert eventually(fn -> File.ls!(root) == [] end)
+      assert eventually(fn -> File.ls!(root) == [] end, @wait)
 
       assert {:error, {:refused, :bad_name}} = Tether.Stream.open(laptop, {:move, ".hidden"})
     end
   end
 
-  describe "the link is cut" do
-    test "mid-stream: the laptop is told, nothing is placed, and the move made again arrives whole" do
+  # Waits until the studio has written some of the big file into its
+  # hidden folder, does `then` to the link, and gives what the studio's
+  # folder held at that moment.
+  defp once_half_written(root, then) do
+    Task.async(fn ->
+      written =
+        eventually(
+          fn ->
+            case Path.wildcard(Path.join(root, ".album.moving-*/raw/2024/roll.bin"),
+                   match_dot: true
+                 ) do
+              [half] -> File.stat!(half).size > 0 and File.ls!(root)
+              [] -> false
+            end
+          end,
+          @wait
+        )
+
+      then.()
+      written
+    end)
+  end
+
+  describe "the link is cut mid-stream" do
+    test "and is back soon: the stream carries on, and the folder arrives whole" do
+      {laptop, link, root} = pair()
+      folder = album(6_000_000)
+
+      # Half of the pack crosses and no more. Once the studio has written
+      # some of it, the link is cut. The client dials again by itself.
+      before = Link.went_up(link)
+      Link.mute_after(link, 3_000_000)
+      cutter = once_half_written(root, fn -> Link.cut(link) end)
+
+      assert {:ok, sent} = Move.push(laptop, folder, "album", resume: 30_000)
+      assert [".album.moving-" <> _] = Task.await(cutter, @wait)
+
+      assert tree(Path.join(root, "album")) == tree(folder)
+      assert Enum.sort(File.ls!(root)) == [".moved", "album"]
+      assert Move.placed?(laptop, "album", sent.sha) == {:ok, true}
+
+      # It carried on and did not start again: a second start would have
+      # put the first half through the link twice, 9 MB and more.
+      assert Link.went_up(link) - before < 7_500_000
+      refute_received {:tether_stream, _, _}
+    end
+
+    test "and stays away longer than the stream waits: the laptop is told, and nothing is placed" do
       {laptop, link, root} = pair()
       folder = album(4_000_000)
 
-      # A third of the pack crosses and no more. Once the studio has
-      # written some of it into its hidden folder, the link is cut.
       Link.mute_after(link, 1_500_000)
+      cutter = once_half_written(root, fn -> Link.down(link) end)
 
-      cutter =
-        Task.async(fn ->
-          written =
-            eventually(fn ->
-              case Path.wildcard(Path.join(root, ".album.moving-*/raw/2024/roll.bin"),
-                     match_dot: true
-                   ) do
-                [half] -> File.stat!(half).size > 0 and File.ls!(root)
-                [] -> false
-              end
-            end)
-
-          Link.cut(link)
-          written
-        end)
-
-      assert Move.push(laptop, folder, "album") == {:error, :disconnected}
-      assert [".album.moving-" <> _] = Task.await(cutter)
+      assert Move.push(laptop, folder, "album", resume: 300) == {:error, :disconnected}
+      assert [".album.moving-" <> _] = Task.await(cutter, @wait)
 
       # Not the folder, not half of it, not the hidden folder it was
       # being written into.
-      assert eventually(fn -> File.ls!(root) == [] end)
+      assert eventually(fn -> File.ls!(root) == [] end, @wait)
 
-      # The client dials again by itself. Today the move starts from the
-      # first byte.
-      wait_up(laptop)
+      # The same move, made again once the link is back, arrives whole.
+      Link.up(link)
+      wait_up(laptop, @wait)
       assert {:ok, _sent} = Move.push(laptop, folder, "album")
       assert tree(Path.join(root, "album")) == tree(folder)
     end
 
-    test "after the last byte and before the verdict: unknown, until the studio is asked" do
+    test "on a stream that does not wait: told at once, nothing placed, and made again" do
       {laptop, link, root} = pair()
-      folder = album(200_000)
+      folder = album(4_000_000)
 
-      # The studio hears the laptop and the laptop no longer hears the
-      # studio: the pack arrives and is placed, the verdict is lost, and
-      # then the link goes.
-      Link.deaf_after(link, 50_000)
+      Link.mute_after(link, 1_500_000)
+      cutter = once_half_written(root, fn -> Link.cut(link) end)
 
-      cutter =
-        Task.async(fn ->
-          placed = eventually(fn -> File.dir?(Path.join(root, "album")) end)
-          Link.cut(link)
-          placed
-        end)
+      assert Move.push(laptop, folder, "album", resume: 0) == {:error, :disconnected}
+      assert [".album.moving-" <> _] = Task.await(cutter, @wait)
+      assert eventually(fn -> File.ls!(root) == [] end, @wait)
 
-      assert {:error, {:unknown, sha}} = Move.push(laptop, folder, "album")
-      assert Task.await(cutter)
+      wait_up(laptop, @wait)
+      assert {:ok, _sent} = Move.push(laptop, folder, "album", resume: 0)
+      assert tree(Path.join(root, "album")) == tree(folder)
+    end
+  end
 
-      wait_up(laptop)
+  describe "the link is cut after the last byte, before the verdict" do
+    # The studio hears the laptop and the laptop no longer hears the
+    # studio: the pack arrives and is placed, the verdict is lost, and
+    # then the link goes.
+    #
+    # The pack is small, 8 KB: bulk bytes are let out a little at a time
+    # as the other side's pongs come back (streams.md, decision 4), and a
+    # connection's first 16 KB need none.
+    defp lose_the_verdict(link, root) do
+      Link.deaf_after(link, 3_000)
+
+      Task.async(fn ->
+        placed = eventually(fn -> File.dir?(Path.join(root, "album")) end, @wait)
+        Link.cut(link)
+        placed
+      end)
+    end
+
+    test "a stream that waits carries on to its end, and the laptop asks by itself" do
+      {laptop, link, root} = pair()
+      folder = album(8_000)
+      cutter = lose_the_verdict(link, root)
+
+      assert {:ok, sent} = Move.push(laptop, folder, "album")
+      assert Task.await(cutter, @wait)
+      assert Move.placed?(laptop, "album", sent.sha) == {:ok, true}
+      assert tree(Path.join(root, "album")) == tree(folder)
+    end
+
+    test "a stream that does not wait: unknown, until the studio is asked" do
+      {laptop, link, root} = pair()
+      folder = album(8_000)
+      cutter = lose_the_verdict(link, root)
+
+      assert {:error, {:unknown, sha}} = Move.push(laptop, folder, "album", resume: 0)
+      assert Task.await(cutter, @wait)
+
+      wait_up(laptop, @wait)
       assert Move.placed?(laptop, "album", sha) == {:ok, true}
       assert tree(Path.join(root, "album")) == tree(folder)
     end
@@ -378,14 +467,14 @@ defmodule Tether.MoveExampleTest do
       Move.cancel(self(), "album")
       assert Move.push(laptop, folder, "album") == {:error, :cancelled}
 
-      assert eventually(fn -> File.ls!(root) == [] end)
+      assert eventually(fn -> File.ls!(root) == [] end, @wait)
       refute_received {:verdict, "album", _}
 
       # What the studio makes of a reset, seen without `push/4` in between.
       assert {:ok, stream} = Tether.Stream.open(laptop, {:move, "album"})
       :ok = Tether.Stream.reset(stream, :cancelled)
       assert_receive {:verdict, "album", {:not_placed, :cancelled}}, 5_000
-      assert eventually(fn -> File.ls!(root) == [] end)
+      assert eventually(fn -> File.ls!(root) == [] end, @wait)
 
       # The connection is as good as before.
       assert {:ok, _sent} = Move.push(laptop, folder, "album")

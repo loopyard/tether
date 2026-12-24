@@ -16,6 +16,12 @@ about 640 lines with its comments. `elixir examples/move.exs` runs both
 ends on loopback, and `test/move_example_test.exs` runs every claim on
 this page over TLS, with the link cut on purpose.
 
+It needs a build with streams that carry on (wire revision 7) on both
+ends. With a peer that speaks revision 6 the example still moves
+folders, and a cut ends the move, as
+[the section on drops](#when-the-connection-drops-the-stream-waits-and-carries-on)
+says.
+
 ## Three things cross, and each is what Tether already has
 
 ```
@@ -23,7 +29,7 @@ this page over TLS, with the link cut on purpose.
    │── call   {:plan, "album", files, bytes} ──────►│ a name that is free? room?
    │◄─────────────────────────────── :ready ────────│
    │                                                │
-   │── stream {:move, "album"} ────────────────────►│ accepted
+   │── stream {:move, "album"}, resume: 60 s ──────►│ accepted
    │── bytes, bytes, bytes ... ────────────────────►│ written into .album.moving-3f9c…
    │── the end: counts and a hash ─────────────────►│ checked, then one rename
    │                                                │
@@ -34,7 +40,7 @@ this page over TLS, with the link cut on purpose.
 | What crosses | Tether's | Why that one |
 |---|---|---|
 | The plan | a call | It is a question, and the laptop needs the answer before it sends a byte. |
-| The folder | one stream | It doesn't fit in a message, and a stream makes a fast sender wait for a slow reader. |
+| The folder | one stream, opened with `resume:` | It doesn't fit in a message, a stream makes a fast sender wait for a slow reader, and this one carries on when the connection is made again. |
 | The verdict | a cast | It is small, it is data a clause can check, and it says which part it is about. |
 
 Nothing is dialed and nothing is proven a second time: all three ride
@@ -127,27 +133,33 @@ Until `tail` is sent, the studio holds nothing it can take for a whole
 folder. That one line is where "certainly not placed" turns into "ask
 the studio", and the rest of this page leans on it.
 
-## A fast disk waits for a slow one, and memory stays at a window
+## A fast disk waits for a slow one, and memory stays at a few windows
 
 Nothing in the example limits its own speed or its own memory, and it
 needs neither. `send/3` returns once its bytes are within what the
 studio said it will hold unread, 1 MB by default
 ([streams.md](streams.md), decision 3). When the studio's disk is the
 slow one, its `recv/2` falls behind, the window fills, `send/3` waits,
-and the laptop stops reading its own disk. A 40 GB folder is in memory
-as one 64 KB read on the laptop, zlib's state on each side, and at most
-a window in flight.
+and the laptop stops reading its own disk.
 
-`test/stream_large_test.exs` measures that for a stream: 256 MB each
+So a 40 GB folder is in memory as one 64 KB read on the laptop, zlib's
+state on each side, and what Tether holds of the stream. For a stream
+that carries on that is at most three windows a side while connected
+and two while it waits, 3 MB and 2 MB at the default
+([streams.md](streams.md), decision 9): what is unread, and what was
+sent and is not yet known to be read, which is what lets it carry on.
+
+`test/stream_large_test.exs` measures a stream's memory: 256 MB each
 way, and the node's binaries grow by about 2 MB. This example adds a 64
 KB buffer and a zlib context to each end, and was not measured on its
 own.
 
-Calls and casts share the connection with the pack. A stream's bytes go
-in 64 KB slices between messages, so a `{:plan, ...}` for the next
-folder is answered while this one crosses. On a slow link that answer
-has been seen to wait seconds
-([#102](https://github.com/loopyard/tether/issues/102), open).
+Calls and casts share the connection with the pack and are not held up
+by it. The writer lets bulk out a little at a time, so a message waits
+behind at most 20 KB of the pack, or what the link moves in its round
+trip and 100 ms more, whichever is greater
+([streams.md](streams.md), decision 4). A `{:plan, ...}` for the next
+folder is answered while this one crosses, on a slow link too.
 
 ## Nothing is in place until the end checks out
 
@@ -179,8 +191,8 @@ verdict =
 entry came, and its counts and hash are the ones counted and hashed
 here. Then `place/4` is one `File.rename/2`, which a file system does
 entirely or not at all. Every other way out of that `with` removes the
-hidden folder: the link dying, a reset, a full disk, a byte changed on
-the way, a sender that goes quiet for 30 seconds.
+hidden folder: the link staying away, a reset, a full disk, a byte changed on the way,
+a sender that goes quiet for 90 seconds.
 
 The laptop is not trusted with the studio's disk. A name that is
 absolute or has `..` in it is refused. So is an entry whose folder did
@@ -219,8 +231,9 @@ defp hand_over(stream, part, peer) do
 end
 ```
 
-The task lives under the studio's own `Task.Supervisor`. When the
-connection ends, its `recv/2` returns `{:error, :disconnected}`, and it
+The task lives under the studio's own `Task.Supervisor`. While the
+connection is away its `recv/2` waits. If the connection is not made
+again in time, `recv/2` returns `{:error, :disconnected}`, and the task
 cleans up and exits in its own time.
 
 One thing can still leave a hidden folder behind: the whole program
@@ -232,12 +245,14 @@ running.
 
 ```elixir
 with {:not_placed, why} <- verdict, do: Stream.reset(stream, why)
-Tether.cast(peer.pid, {:verdict, part, verdict})
+laptop = {:via, Tether.Listener, {peer.assigns.listener, peer.id}}
+Tether.cast(laptop, {:verdict, part, verdict})
 ```
 
-`peer.pid` is the connection the stream came on, so the verdict goes
-back to that laptop and no other. On the laptop it is one clause, and
-what it is given is checked where it is used:
+The verdict goes to the laptop by its id, on whatever connection it has
+now. `peer.pid` would be the connection the stream was opened on, and
+that one may be gone while the stream carried on. On the laptop it is
+one clause, and what it is given is checked where it is used:
 
 ```elixir
 def handle_cast({:verdict, part, verdict}, peer) when is_binary(part),
@@ -257,22 +272,29 @@ should number its tries, and put the number in the open and the
 verdict. The example doesn't: each test's connection sees one try, or
 dies between two.
 
-The laptop doesn't wait blind. The studio's cast is on the wire before
-its end of the stream closes, so the laptop reads the stream, and
-`:eof` means the verdict has arrived:
+The laptop doesn't wait blind. The studio ends its side of the stream
+cleanly only after it placed the folder and said so, and resets it
+otherwise. So the laptop reads the stream to its end, and then looks
+for the verdict:
 
 ```elixir
 with :ok <- Stream.send(stream, tail, timeout),
      :ok <- Stream.close(stream) do
   case Stream.recv(stream, timeout) do
-    :eof -> verdict(part, sent) || unknown
-    {:error, {:reset, _why}} -> verdict(part, sent) || unknown
+    :eof -> verdict(part, sent) || ask(peer, part, sent)
+    {:error, {:reset, _why}} -> verdict(part, sent) || ask(peer, part, sent)
     _other -> unknown
   end
 else
   _error -> unknown
 end
 ```
+
+A cast is not sent again after a disconnect, and a stream that carries
+on is. So the stream can reach its end on a new connection when the
+verdict was said on the one that died. Then no verdict comes, and
+`ask/3` puts the question that has an answer: is the pack with this
+hash in place under this name?
 
 ## Cancel is a reset
 
@@ -294,28 +316,70 @@ dies is reset `:owner_down`.
 The connection is untouched by any of it. The test cancels a move and
 makes the next on the same connection.
 
-## When the connection drops
+## When the connection drops, the stream waits, and carries on
 
-Today a stream ends with its connection ([streams.md](streams.md),
-decision 1). What the laptop knows depends on when.
+The stream is opened to wait for the next connection:
 
-| The link dies | `Move.push/4` returns | On the studio's disk | Then |
+```elixir
+{:ok, stream} = Tether.Stream.open(studio, {:move, "album"}, resume: 60_000)
+```
+
+That option is the whole change. When the hotel's Wi-Fi drops, the
+laptop's `send/3` and the studio's `recv/2` wait where they are. The
+client dials again by itself. Each side says how many bytes it has, the
+laptop sends from there, and both calls return as if nothing had
+happened ([streams.md](streams.md), decision 9). The zlib state, the
+running hash, the open file and the hidden folder were in two processes
+that never stopped, so the pack goes on from the middle of a file.
+Nothing in `Move.Folder` knows it happened.
+
+The test cuts the link with half of a 6 MB pack across and part of a
+file written. The move returns `{:ok, sent}`, the folder is whole, and
+the bytes through the link show it carried on: a second start would
+have put the first half through twice.
+
+Should a move use it? For this one, yes, and that was a decision with
+a cost on each side:
+
+- **For:** a move cut at 39 of 40 GB goes on from there. Without it,
+  over a link that drops every few minutes, a big folder never arrives.
+- **For:** it takes nothing away. The pack, the hidden folder, the hash
+  and the one rename are untouched, so whole-or-nothing holds exactly
+  as before. A stream that can't carry on ends as one without
+  `resume:` does.
+- **Against:** each side holds up to three windows of the stream, not
+  one, and a listener takes them from `max_listener_bytes:`.
+- **Against:** the studio keeps a half-written hidden folder for as
+  long as it waits. So the wait is bounded, by the shortest of what the
+  laptop asked and each side's `stream_resume_ms:` (60 seconds).
+- **Against:** a verdict cast can be lost where the stream is not. That
+  is why the verdict goes by id, and why the laptop asks.
+
+A stream is held in memory by two running programs. It is not a stored
+file, and these still end a move ([Deploy streams that carry
+on](streams.md#deploy-streams-that-carry-on)):
+
+| What happens | `Move.push/4` returns | On the studio's disk | Then |
 |---|---|---|---|
-| before or during the plan | what `Tether.call/3` did | nothing | Plan again. |
-| mid-stream, before `tail` left | `{:error, :disconnected}` | nothing: the hidden folder is removed | Move it again, from the first byte. |
-| after `tail` left, before the verdict came | `{:error, {:unknown, sha}}` | `album`, whole, or nothing | Ask. |
+| the link is back within the wait | `{:ok, sent}` | `album`, whole | Nothing. It carried on. |
+| the link stays away longer | `{:error, :disconnected}` | nothing: the hidden folder is removed | Move it again, from the first byte. |
+| the studio's program restarts | the same | nothing, once `sweep/1` has run | The same. |
+| the studio is several instances behind one address, and the next connection reaches another | the same | nothing | Route a laptop to the same instance, or give each an address. |
+| either end speaks only revision 6, or the listener has no `authenticate:` | as a stream without `resume:` | nothing | The same, on every cut. |
+| the whole pack left, and the studio can't be reached to ask | `{:error, {:unknown, sha}}` | `album`, whole, or nothing | Ask. |
 
-The middle row is the common one, and it is known. The end of the pack
-never left, so no rename can have happened, and the test checks the
-studio's folder is empty: not `album`, not half of it, not the hidden
-folder. Tether's client dials again by itself, and the same
-`Move.push/4` then arrives whole.
+Every row but the last is known. Until `tail` leaves, the end of the
+pack has not crossed, so no rename can have happened. The tests check
+the studio's folder is empty after a cut that outlasts the wait, and
+after a cut on a stream opened with `resume: 0`: not `album`, not half
+of it, not the hidden folder. The same `Move.push/4` then arrives
+whole.
 
 The last row is a call's "unknown", for the same reason: the laptop's
-bytes all left, and the answer did not come back. It is narrow, and it
-can't be closed from the laptop's side. So the studio keeps a receipt,
-an empty file named by the part and its hash, written just before the
-rename, and answers a question about it:
+bytes all left, and no answer came back. It can't be closed from the
+laptop's side. So the studio keeps a receipt, an empty file named by
+the part and its hash, written just before the rename, and answers a
+question about it:
 
 ```elixir
 {:error, {:unknown, sha}} = Move.push(studio, folder, "album")
@@ -324,24 +388,15 @@ rename, and answers a question about it:
 ```
 
 `true` is the pack with that hash, in place under that name. `false`
-means move it again. The test makes this happen: the link goes deaf one
-way, the studio places the folder, the verdict is lost, and the laptop
-is told by asking.
+means move it again. With a stream that waits, `Move.push/4` asks this
+by itself and returns `{:ok, sent}`. The test makes both happen: the
+link goes deaf one way, the studio places the folder, the verdict is
+lost, and the link is cut.
 
-### Starting again costs the whole folder, today
-
-A move cut at 39 of 40 GB starts from the first byte. For a folder of
-megabytes on a decent link that is the right trade: no state, and
-nothing to get wrong. For gigabytes over a hotel's Wi-Fi it may never
-finish.
-
-[#104, "A stream can outlive its connection"](https://github.com/loopyard/tether/pull/104),
-is an open pull request that changes this. As proposed there,
-`Tether.Stream.open(peer, open, resume: 60_000)` keeps a stream across
-a reconnect and carries on from the last byte the other side took. It
-is not merged, and nothing on this page uses it. If it lands, the pack,
-the hidden folder, the hash and the one rename stay exactly as they are.
-What changes is the middle row of the table: a drop becomes a pause.
+A move that must survive a restart of either program needs more than
+this page has: a pack kept on disk as it arrives, and a stream opened
+from the offset the other side says it holds. streams.md says the same
+of any stored copy.
 
 ## What the example leaves out
 
@@ -360,6 +415,7 @@ What changes is the middle row of the table: a drop becomes a pause.
 - **A source that keeps changing.** A file whose size or time changed
   while it was read stops the pack, `{:changed, name}`. A file changed
   after it was read is not noticed.
+- **A try's number.** See the verdict, above.
 - **Deleting the original.** A move that removes the source does so
   only after `{:ok, sent}`, or after `placed?/3` said `true`.
 - **A third machine in the middle.** Two peers that both dial a server
@@ -369,15 +425,17 @@ What changes is the middle row of the table: a drop becomes a pause.
 
 ## What is tested
 
-`test/move_example_test.exs`, nine tests, each with its own listener
+`test/move_example_test.exs`, twelve tests, each with its own listener
 over TLS on loopback and a small proxy that fails on command:
 
 | | |
 |---|---|
 | A folder moves whole | files, modes, a link, an empty folder and 3 MB that don't compress arrive as they left; the same name again is `{:refused, :taken}` |
 | No room | the plan refuses; a stream opened without a plan is stopped at `max_bytes` and leaves nothing |
-| Cut mid-stream | with part of a file written, the link is cut: `{:error, :disconnected}`, the studio's folder empty, and the move made again arrives whole |
-| Cut before the verdict | `{:error, {:unknown, sha}}`, then `placed?/3` is `{:ok, true}` |
+| Cut mid-stream, back soon | with part of a file written, the link is cut: the stream carries on, `{:ok, sent}`, the folder whole, and the first half crossed once |
+| Cut mid-stream, away longer than the wait | `{:error, :disconnected}`, the studio's folder empty, and the move made again arrives whole |
+| Cut mid-stream, `resume: 0` | the same, told at once |
+| Cut before the verdict | a stream that waits ends `{:ok, sent}` by asking; one that doesn't is `{:error, {:unknown, sha}}`, then `placed?/3` is `{:ok, true}` |
 | Cancel | `{:error, :cancelled}`, nothing left, and the next move on the same connection works |
 | A stopped program | `sweep/1` removes hidden folders and nothing else |
 | A pack on its own | round trip; cut short, changed, too big, followed by more; names that leave the folder, come twice or go through a link |

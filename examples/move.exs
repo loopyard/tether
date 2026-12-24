@@ -38,7 +38,8 @@ System.put_env("MOVE_SECRET", Base.encode64(:crypto.strong_rand_bytes(32)))
        secret: {System, :fetch_env!, ["MOVE_SECRET"]},
        authenticate: fn
          %{laptop: name} when is_binary(name) and byte_size(name) <= 32 ->
-           {:ok, name, %{root: root, max_bytes: 1_000_000_000, unpacks: Move.Unpacks}}
+           {:ok, name,
+            %{root: root, max_bytes: 1_000_000_000, unpacks: Move.Unpacks, listener: Move.Laptops}}
 
          _ ->
            {:error, :unauthorized}

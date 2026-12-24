@@ -196,7 +196,7 @@ File.stream!("sales.csv", 65_536) |> Enum.into(stream)
 
 The last line returns once headquarters has written the whole file and its handler has returned. Neither side holds more than 1 MB of a stream unread, and a fast sender waits for a slow reader. A stream ends with its connection and is not resumed. [Streams](docs/streams.md) covers forwarding a TCP port, resets and limits.
 
-[Moving a folder](docs/moving-a-folder.md) is a worked example that puts a call, a stream and a cast together: a folder arrives on the other machine whole or not at all, even when the link is cut halfway. Run it with `elixir examples/move.exs`.
+[Moving a folder](docs/moving-a-folder.md) is a worked example that puts a call, a stream and a cast together: a folder arrives on the other machine whole or not at all. A link cut halfway is carried on over, and one that stays away leaves nothing behind. Run it with `elixir examples/move.exs`.
 
 ## Calling from Erlang
 
