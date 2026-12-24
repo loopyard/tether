@@ -184,13 +184,19 @@ defmodule Tether.Peer.Writer do
 
   # No room for more bulk, until a pong says some has arrived. Not for
   # ever: bulk that has not arrived within `send_timeout:` is a write that
-  # did not finish in it, though the socket took it.
+  # did not finish in it, though the socket took it. The socket would have
+  # closed itself for that one; here what it still holds is let go, so
+  # that closing it does not wait for a peer that is not reading.
   defp waits(state) do
     {:value, mark} = :queue.peek(state.marks)
 
     case Pace.asked_at(mark) + state.send_timeout - now() do
-      left when left > 0 -> {:noreply, report(state), left}
-      _over -> next({:error, :timeout, state})
+      left when left > 0 ->
+        {:noreply, report(state), left}
+
+      _over ->
+        Transport.abandon(state.t)
+        next({:error, :timeout, state})
     end
   end
 

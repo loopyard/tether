@@ -188,7 +188,8 @@ connection starts at the floor and at most doubles with each answer, as
 TCP does. Any peer answers pings, so the other side needs no new build.
 
 If the other side stops answering while bulk waits, the connection ends
-after `send_timeout`, as it does when a write is not taken.
+after `send_timeout`, as it does when a write is not taken, and what the
+socket still held is let go.
 
 Streams take no more than half of `max_send_queue_bytes:` of the send
 queue (4 MB by default): past that a `send/3` waits for the writer, as

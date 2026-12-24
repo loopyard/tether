@@ -667,6 +667,32 @@ defmodule Tether.LimitsTest do
     end
   end
 
+  test "a peer that stops answering ends the connection within send_timeout, whatever its socket still holds" do
+    # The socket takes all it is given (high_watermark), as one on a slow
+    # link does, so no write waits: it is the bulk not answered for that
+    # ends the connection, and closing doesn't wait for what is left.
+    c =
+      connect(deaf_server(),
+        protocol: "limits-frame",
+        handler: nil,
+        hello: %{id: "c"},
+        socket: [sndbuf: 8_192, high_watermark: 50_000_000],
+        send_timeout: 1_000,
+        heartbeat_ms: 60_000,
+        dead_after_ms: 120_000
+      )
+
+    ref = Tether.watch(c)
+    assert_receive {:tether, ^ref, :up}
+    assert_receive {:deaf, _socket}, 2_000
+
+    for _ <- 1..60, do: assert(:ok = Tether.cast(c, blob(50_000)))
+    assert :ok = Tether.cast(c, blob(500_000))
+
+    {ms, _} = timed(fn -> assert_receive {:tether, ^ref, :down}, 20_000 end)
+    assert ms < 4_000
+  end
+
   # A server by hand that finishes the handshake and then reads nothing.
   defp deaf_server do
     {:ok, l} =

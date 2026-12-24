@@ -359,6 +359,27 @@ defmodule Tether.Transport do
   @spec close(t()) :: :ok | {:error, reason()}
   def close(%__MODULE__{mod: mod, socket: s}), do: mod.close(s)
 
+  @doc false
+  # What was written and has not left is not worth waiting for: the other
+  # end has stopped answering. Closing a socket waits seconds for what its
+  # driver still holds; after this it doesn't. A link that holds nothing
+  # of its own has nothing to forget.
+  @spec abandon(t()) :: :ok
+  def abandon(%__MODULE__{kind: kind, socket: s}) when kind in [:tcp, :local] do
+    _ = :inet.setopts(s, linger: {true, 0})
+    :ok
+  end
+
+  def abandon(%__MODULE__{kind: :tls, socket: s}) do
+    _ = :ssl.setopts(s, linger: {true, 0})
+    # Closing also waits 5 s to be told the other end has closed; not so
+    # once both ways are shut.
+    _ = :ssl.shutdown(s, :read_write)
+    :ok
+  end
+
+  def abandon(%__MODULE__{}), do: :ok
+
   @doc "Deliver the next frame as a message, once."
   @spec next(t()) :: :ok | {:error, reason()}
   def next(%__MODULE__{mod: mod, socket: s}), do: mod.next(s)
