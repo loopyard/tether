@@ -141,4 +141,8 @@ tlc ResumeStrict.cfg NeverBroken Resume.tla
 # And one a slow machine found: the hello of a leg that is gone, read
 # after a newer leg's.
 tlc ResumeAnyLeg.cfg Exact Resume.tla
+# A leg's first word from each side answers what came before it, so an end
+# said again on it was answered already: answered twice, it breaks the
+# rule that nothing is said twice on a leg.
+tlc ResumeOweAgain.cfg NeverBroken Resume.tla
 exit $status

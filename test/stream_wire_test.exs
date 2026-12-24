@@ -274,7 +274,9 @@ defmodule Tether.StreamWireTest do
             <<3, 1_025::16>>,
             <<4>>,
             <<5>>,
-            <<2, 0, 1::32, "x">>
+            <<2, 0, 1::32, "x">>,
+            <<2, 2>>,
+            <<3, 0::16, 3, 0::16>>
           ] do
         s = client(port)
         :ok = keep(s, 1, :hold)
@@ -299,6 +301,7 @@ defmodule Tether.StreamWireTest do
       port: port
     } do
       gone = Codec.encode(:gone)
+      busy = Codec.encode(:busy)
 
       for bad <- [
             hello(1, 0),
@@ -311,11 +314,16 @@ defmodule Tether.StreamWireTest do
         s = client(port, hello: %{id: id})
         :ok = keep(s, 1, :hold)
         assert {:ok, {:accept, 1, _}} = until(s, &match?({:accept, 1, _}, &1))
-        :ok = Wire.send_term(s, {:resume, 3, 65_536, @key, bad})
-        assert {:ok, {:refuse, 3, ^gone}} = ended(s, 3)
+        # A second leg on the connection it has one on: not now.
+        :ok = Wire.send_term(s, {:resume, 3, 65_536, @key, hello(0, 0)})
+        assert {:ok, {:refuse, 3, ^busy}} = ended(s, 3)
+        :gen_tcp.close(s)
+        s = client(port, hello: %{id: id})
+        :ok = Wire.send_term(s, {:resume, 1, 65_536, @key, bad})
+        assert {:ok, {:refuse, 1, ^gone}} = ended(s, 1)
         # It is gone for good.
-        :ok = Wire.send_term(s, {:resume, 5, 65_536, @key, hello(0, 0)})
-        assert {:ok, {:refuse, 5, ^gone}} = ended(s, 5)
+        :ok = Wire.send_term(s, {:resume, 3, 65_536, @key, hello(0, 0)})
+        assert {:ok, {:refuse, 3, ^gone}} = ended(s, 3)
         assert answers?(s)
       end
 

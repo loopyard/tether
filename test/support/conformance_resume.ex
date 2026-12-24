@@ -198,7 +198,9 @@ defmodule Tether.Conformance.Resume do
       told: r["told"],
       their_end: r["theirEnd"],
       their_reset: r["theirReset"],
-      owes: Enum.map(r["owes"], &atom/1)
+      heard: MapSet.new(r["heard"], &heard/1),
+      owes: Enum.map(r["owes"], &atom/1),
+      answered: set(r["answered"])
     }
   end
 
@@ -227,9 +229,14 @@ defmodule Tether.Conformance.Resume do
       unread: r.unread_bytes,
       said: MapSet.new(r.said),
       ever: MapSet.new(r.ever),
-      acked: MapSet.new(r.acked)
+      acked: MapSet.new(r.acked),
+      heard: MapSet.new(r.heard),
+      answered: MapSet.new(r.answered)
     })
   end
+
+  defp heard([what]), do: atom(what)
+  defp heard(["done", what]), do: {:done, atom(what)}
 
   defp set(list), do: MapSet.new(list, &atom/1)
   defp held(queue), do: queue |> :queue.to_list() |> IO.iodata_length()

@@ -231,7 +231,9 @@ defmodule Tether.Listener do
       },
       # Streams that outlive a connection, and so its peer. They stop after
       # the peers do.
-      Tether.Stream.Keepers.child_spec({name(sup, :keepers), name(sup, :registrar)})
+      Tether.Stream.Keepers.child_spec(
+        {name(sup, :keepers), name(sup, :registrar), options.hibernate_after}
+      )
       |> Map.merge(%{restart: :permanent, shutdown: 5_000}),
       %{
         id: :peers,

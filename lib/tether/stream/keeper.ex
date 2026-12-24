@@ -25,6 +25,11 @@ defmodule Tether.Stream.Keeper do
 
   # How much goes to the peer at once: two frames of a stream.
   @batch 131_072
+  # What it was opened with is held as bytes up to this many (as
+  # `Tether.streams/1` shows it), and of a bigger one only its name.
+  @kept_open 1_024
+  # The least time a handler has to return once its stream was reset.
+  @least_ms 5_000
   # How long before a leg the other side had no room for is asked for
   # again.
   @again_ms 500
@@ -44,21 +49,27 @@ defmodule Tether.Stream.Keeper do
       key: args.key,
       # What it was opened with, as bytes, and what telemetry says of the
       # connection it was opened on.
-      open: args.open,
+      open: brief(args.open),
       meta: args.meta,
       r: Resume.new(args.window, args.ms),
       # Its first leg's id: what the stream's handle says.
       id: Map.get(args, :id, 1),
       owner: nil,
       owner_ref: nil,
-      # The handler of an accepted one, until it has decided and after.
+      # The handler of an accepted one, until it has returned: the stream
+      # has its place for as long, and `lingers` once it was reset, for a
+      # time only.
       handler: nil,
+      handler_ref: nil,
+      lingers: false,
       deciding: false,
       # Whoever waits in open/3, until the first leg is up.
       first: nil,
       reader: nil,
       sender: nil,
       leg: nil,
+      # The first leg of an accepted one, until there is another.
+      first_leg: nil,
       # Requests to the leg's peer not yet answered: for bytes, with
       # bytes, and for a leg.
       asking: nil,
@@ -84,7 +95,8 @@ defmodule Tether.Stream.Keeper do
   @impl true
   def handle_continue({:start, %{side: :opened} = args}, state) do
     {hello, r} = Resume.hello(state.r)
-    request = {:stream_keep, state.open, state.key, hello, args.by}
+    request = {:stream_keep, args.open, state.key, hello, args.by}
+    wait(:open, args.by)
 
     state = %{
       own(state, args.owner)
@@ -101,13 +113,15 @@ defmodule Tether.Stream.Keeper do
       {:ok, r} ->
         me = self()
         stream = handle(state)
-        fun = fn -> Tether.Peer.decide(args.handler, state.open, args.about, me, stream) end
+        %{handler: handler, open: open, about: about} = args
+        fun = fn -> Tether.Peer.decide(handler, open, about, me, stream) end
         {:ok, pid} = Task.Supervisor.start_child(state.tasks, fun, shutdown: :brutal_kill)
-        state = %{own(state, pid) | r: r, handler: pid, deciding: true}
-        {:noreply, greet(state, args)}
+        ref = Process.monitor(pid)
+        state = %{own(state, pid) | r: r, handler: pid, handler_ref: ref, deciding: true}
+        {:noreply, greet(%{state | first_leg: Keepers.leg(args)}, args)}
 
       {:error, :broken} ->
-        decided(args, {:refuse, Codec.encode(:not_understood)})
+        decided(state, args, {:refuse, Codec.encode(:not_understood)})
         {:stop, :normal, state}
     end
   end
@@ -232,16 +246,17 @@ defmodule Tether.Stream.Keeper do
   def handle_cast({:resume, %{hello: hello} = asked}, state) do
     cond do
       state.over ->
-        decided(asked, {:refuse, Codec.encode(:done)})
+        decided(state, asked, {:refuse, Codec.encode(:done)})
         {:noreply, state}
 
       state.ended != nil or state.deciding ->
-        decided(asked, {:refuse, Codec.encode(:gone)})
+        decided(state, asked, {:refuse, Codec.encode(:gone)})
         {:noreply, state}
 
-      # From a connection that has ended, heard after the next one's.
+      # From a connection that has ended, heard after the next one's; or a
+      # second on this one, which no honest side asks for.
       Resume.stale?(state.newest, asked.at) ->
-        decided(asked, {:refuse, Codec.encode(:busy)})
+        decided(state, asked, {:refuse, Codec.encode(:busy)})
         {:noreply, state}
 
       true ->
@@ -249,14 +264,24 @@ defmodule Tether.Stream.Keeper do
           {:ok, r} ->
             # The leg before may not have been heard to end yet.
             state = if state.leg, do: state |> detach() |> pause(), else: state
-            decided(asked, {:accept, self()})
-            done(resumed(greet(%{state | r: r, newest: asked.at}, asked)))
+            decided(state, asked, {:accept, self()})
+            state = %{state | r: r, newest: asked.at, first_leg: nil}
+            done(resumed(greet(state, asked)))
 
           {:error, :broken} ->
-            decided(asked, {:refuse, Codec.encode(:gone)})
+            decided(state, asked, {:refuse, Codec.encode(:gone)})
             done(finish(state))
         end
     end
+  end
+
+  # A leg was accepted once it had been given up: the other side was not
+  # told. One that never heard its stream was accepted has none to carry
+  # on.
+  def handle_cast({:unheard, peer, conn, id}, state) do
+    if state.first_leg == {peer, conn, id} and state.ended == nil,
+      do: done(finish(state)),
+      else: handle_cast({:cancelled, peer, conn, id}, state)
   end
 
   # The other side has given up on a leg, or its connection has ended.
@@ -282,11 +307,11 @@ defmodule Tether.Stream.Keeper do
   def handle_info({:tether_stream_decided, _conn, _id, decision}, %{deciding: true} = state) do
     case decision do
       {:accept, _pid} ->
-        decided(state.leg, {:accept, self()})
+        decided(state, state.leg, {:accept, self()})
         done(ask(%{state | deciding: false}))
 
       {:refuse, _reason} ->
-        decided(state.leg, decision)
+        decided(state, state.leg, decision)
         {:stop, :normal, %{state | over: true}}
     end
   end
@@ -304,6 +329,14 @@ defmodule Tether.Stream.Keeper do
     {:noreply, %{state | reader: nil}}
   end
 
+  # Whoever opened it waits no longer: accepted, perhaps, by a side that
+  # never said hello.
+  def handle_info({:late, :open}, %{first: from} = state) when from != nil do
+    GenServer.reply(from, {:error, :timeout})
+    state = if state.leg, do: detach(state), else: state
+    {:stop, :normal, %{state | first: nil, over: true}}
+  end
+
   def handle_info({:late, _what}, state), do: {:noreply, state}
 
   # It was not carried on in time. One that was over for this side, which
@@ -317,6 +350,12 @@ defmodule Tether.Stream.Keeper do
     do: {:noreply, open_leg(state)}
 
   def handle_info(:again, state), do: {:noreply, state}
+
+  def handle_info(:stop_handler, state), do: done(stop_handler(state))
+
+  # Its handler has returned, whoever owns the stream now.
+  def handle_info({:DOWN, ref, :process, _pid, _reason}, %{handler_ref: ref} = state),
+    do: done(%{state | handler: nil, handler_ref: nil})
 
   def handle_info({:DOWN, ref, :process, _pid, reason}, %{owner_ref: ref} = state),
     do: owner_down(%{state | owner: nil, owner_ref: nil}, reason)
@@ -658,10 +697,21 @@ defmodule Tether.Stream.Keeper do
   defp done(%{ended: why} = state) when why != nil, do: drained(state)
 
   defp done(state) do
-    state = state |> feed() |> serve() |> pump()
+    state = state |> feed() |> serve() |> pump() |> linger()
     state = if state.side == :accepted and Resume.over?(state.r), do: over(state), else: state
     drained(state)
   end
+
+  # Reset by either side, its handler may still be running, in something
+  # that never looks at the stream: it is stopped after as long as a pause
+  # may last. (One whose stream ended cleanly goes on to its own end.)
+  defp linger(%{lingers: false, handler: pid, r: r} = state)
+       when pid != nil and (r.reset != nil or r.their_reset != nil) do
+    Process.send_after(self(), :stop_handler, max(r.ms, @least_ms))
+    %{state | lingers: true}
+  end
+
+  defp linger(state), do: state
 
   # Known to be over: the leg may still be closing.
   defp over(%{over: true} = state), do: state
@@ -732,14 +782,16 @@ defmodule Tether.Stream.Keeper do
     end
   end
 
-  # Nothing of it is left to read or to say: its place is given back, and
+  # Nothing of it is left to read or to say, and its handler has returned
+  # (or a peer that opens and resets would have any number of them
+  # running): its place is given back, and
   # it stays a while only to say how it ended (Tether.Stream.Keepers).
   defp drained(state) do
     r = state.r
 
     drained? =
       state.ended != nil or
-        (state.over and state.leg == nil and
+        (state.over and state.leg == nil and state.handler == nil and
            (state.owner == nil or
               (r.unread_bytes == 0 and (state.eof or r.their_reset != nil or r.reset != nil))))
 
@@ -781,7 +833,7 @@ defmodule Tether.Stream.Keeper do
     do: {:stop, :normal, %{state | first: nil, over: true}}
 
   defp owner_down(%{deciding: true} = state, _reason) do
-    decided(state.leg, {:refuse, Codec.encode(:raised)})
+    decided(state, state.leg, {:refuse, Codec.encode(:raised)})
     {:stop, :normal, %{state | over: true}}
   end
 
@@ -820,16 +872,20 @@ defmodule Tether.Stream.Keeper do
   end
 
   # Its handler goes with it.
-  defp give_up(%{handler: nil} = state), do: %{state | over: true}
+  defp give_up(state), do: %{stop_handler(state) | over: true}
 
-  defp give_up(state) do
+  defp stop_handler(%{handler: nil} = state), do: state
+
+  defp stop_handler(state) do
+    Process.demonitor(state.handler_ref, [:flush])
+
     try do
       Task.Supervisor.terminate_child(state.tasks, state.handler)
     catch
       :exit, _ -> :ok
     end
 
-    %{state | handler: nil, over: true}
+    %{state | handler: nil, handler_ref: nil}
   end
 
   defp answer_all(state, answer) do
@@ -850,8 +906,14 @@ defmodule Tether.Stream.Keeper do
 
   # What decides on a leg the other side opened, said to its peer as a
   # handler's word is (Tether.Peer).
-  defp decided(%{peer: peer, conn: conn, id: id}, decision),
-    do: send(peer, {:tether_stream_decided, conn, id, decision})
+  defp decided(state, asked, decision) do
+    Keepers.decided(state.keepers, asked)
+    Keepers.answer(asked, decision)
+  end
+
+  # A binary of its own, not a part of the frame it came in.
+  defp brief(open) when byte_size(open) <= @kept_open, do: :binary.copy(open)
+  defp brief(open), do: Codec.encode(Codec.named(open))
 
   defp own(state, pid), do: %{state | owner: pid, owner_ref: Process.monitor(pid)}
 

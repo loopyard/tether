@@ -796,7 +796,8 @@ opened, accepted, refused, credited and ended as any stream is; its
 bytes are not the application's own but the pieces below. Its first leg
 is opened with `keep`. When a connection ends and the next is up, the
 side that sent `keep` opens the next leg on it with `resume`, naming the
-same `key`; the other side never does.
+same `key`; the other side never does. A connection carries one leg of a
+stream, at most.
 
 ```text
 opener                                              other side
@@ -844,7 +845,9 @@ The rules:
   it was read. So neither side holds more than a window unread and a
   window sent.
 - **An end and a reset are said again on every leg** until the other
-  side says it has them. What came before a reset is still sent first.
+  side says it has them. Each, and each word that it has them, is said
+  once on a leg at most: one the other side has already answered on this
+  leg is not answered again. What came before a reset is still sent first.
 - **The leg is read whether or not the application reads**, so what is
   taken is heard while the stream's own window is full.
 - **When it is over the other side ends the leg**, with `end`, and the
@@ -860,7 +863,7 @@ doesn't know as `:gone`:
 |---|---|
 | `:gone` | the other side has no such stream of this peer: its time ran out, it was never here, or its hello can't be true. It ends, as at the end of a connection |
 | `:done` | the other side had it, and it is over: everything arrived, both ways |
-| `:busy` | `max_streams` are open on the connection: try again |
+| `:busy` | `max_streams` are open on the connection, or it has carried a leg of this stream already: try again |
 
 A stream is found only under the identity that opened it, the id its
 `authenticate:` gave. A peer with another id that sends the right `key`
@@ -869,7 +872,8 @@ is refused `:gone`, as one that made it up is.
 A hello whose `got` is less than what was already said to be read or
 more than was sent, whose `read` is over its `got` or less than was said
 before, or whose `window` or `ms` is not the one agreed; bytes past the
-window; and any piece not in the table: the side that finds one resets
+window; an end, a reset or a word that it has either, said twice on a
+leg; and any piece not in the table: the side that finds one resets
 the leg and ends the stream. The connection stays up.
 
 ### What a receiver refuses

@@ -49,7 +49,8 @@ New(s) ==
    ended |-> FALSE, reset |-> FALSE,
    said |-> {}, ever |-> {}, acked |-> {},
    got |-> 0, read |-> 0, told |-> 0,
-   theirEnd |-> FALSE, theirReset |-> FALSE, owes |-> <<>>]
+   theirEnd |-> FALSE, theirReset |-> FALSE,
+   heard |-> {}, owes |-> <<>>, answered |-> {}]
 
 Init ==
   /\ total \in [Sides -> 0..Bytes]
@@ -91,6 +92,7 @@ Link(x, h) ==
         !.upto = h.read + w,
         !.said = IF Wrong = "endonce" THEN @ ELSE {},
         !.told = IF Wrong = "toldlate" THEN x.read ELSE @,
+        !.heard = {}, !.answered = {},
         !.owes = (IF x.theirEnd THEN <<"end">> ELSE <<>>)
                  \o (IF x.theirReset THEN <<"reset">> ELSE <<>>)]
 
@@ -112,7 +114,7 @@ Next1(x) ==
   ELSE [t |-> "none"]
 
 Say1(x, m) ==
-  CASE m.t = "done"  -> [x EXCEPT !.owes = Tail(@)]
+  CASE m.t = "done"  -> [x EXCEPT !.owes = Tail(@), !.answered = @ \cup {m.what}]
     [] m.t = "taken" -> [x EXCEPT !.told = x.read]
     [] m.t = "byte"  ->
          [x EXCEPT !.written = @ + 1, !.furthest = Max(@, x.written + 1),
@@ -120,19 +122,31 @@ Say1(x, m) ==
     [] m.t \in {"end", "reset"} ->
          [x EXCEPT !.said = @ \cup {m.t}, !.ever = @ \cup {m.t}]
 
+\* What a side says once on a leg, at most.
+Once(m) ==
+  CASE m.t = "done"             -> {<<"done", m.what>>}
+    [] m.t \in {"end", "reset"} -> {<<m.t>>}
+    [] OTHER                    -> {}
+
+\* It is told that its end or reset came once on each leg.
+Owe(x, what) ==
+  IF (what \in x.answered \/ \E i \in DOMAIN x.owes : x.owes[i] = what)
+     /\ Wrong /= "oweagain"
+  THEN x.owes ELSE Append(x.owes, what)
+
 \* What came is what an honest side could have said.
-Sound(x, m) ==
+Sound(x, m) == Once(m) \cap x.heard = {} /\
   CASE m.t = "byte"  -> /\ ~x.theirEnd /\ ~x.theirReset
                         /\ x.got + 1 <= x.told + x.window
     [] m.t = "taken" -> m.read >= x.upto - x.window /\ m.read <= x.written
     [] m.t = "done"  -> m.what \in x.ever
     [] OTHER         -> TRUE
 
-Came1(x, m) ==
+Came1(y, m) == LET x == [y EXCEPT !.heard = @ \cup Once(m)] IN
   CASE m.t = "byte"  -> [x EXCEPT !.got = @ + 1, !.read = IF x.reset THEN x.got + 1 ELSE @]
     [] m.t = "taken" -> LetGo([x EXCEPT !.upto = m.read + x.window], m.read)
-    [] m.t = "end"   -> [x EXCEPT !.theirEnd = TRUE, !.owes = Append(@, "end")]
-    [] m.t = "reset" -> LetGo([x EXCEPT !.theirReset = TRUE, !.owes = Append(@, "reset")],
+    [] m.t = "end"   -> [x EXCEPT !.theirEnd = TRUE, !.owes = Owe(x, "end")]
+    [] m.t = "reset" -> LetGo([x EXCEPT !.theirReset = TRUE, !.owes = Owe(x, "reset")],
                               x.takenIn)
     [] m.t = "done"  -> LetGo([x EXCEPT !.acked = @ \cup {m.what}], x.takenIn)
 
@@ -200,7 +214,7 @@ Accept ==
 Late(h) ==
   /\ h \in late
   /\ late' = late \ {h}
-  /\ IF (h.n < newest /\ Wrong /= "anyleg") \/ Over(r["a"])
+  /\ IF (h.n <= newest /\ Wrong /= "anyleg") \/ Over(r["a"])
      THEN UNCHANGED <<r, newest, broken>>
      ELSE IF Possible(r["a"], h.hello)
      THEN /\ r' = [r EXCEPT !["a"] = Told(Link(@, h.hello))]
@@ -328,6 +342,7 @@ Bounded ==
   \A s \in Sides :
     /\ r[s].takenIn - r[s].heldFrom <= r[s].window
     /\ r[s].got - r[s].read <= r[s].window
+    /\ Len(r[s].owes) <= 2
 
 \* When nothing more can happen but a cut, the stream is over for both:
 \* no side waits for word that will not come. (Every step but Open uses up

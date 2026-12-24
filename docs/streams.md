@@ -466,8 +466,15 @@ the opener asked for and each side's `stream_resume_ms:` (60 seconds;
 the stream, `:disconnected`: waiting calls are told, a handler still
 running is stopped, and everything held is let go. So is it when the
 client or the listener stops. What is remembered of a stream that ended
-cleanly is its key, for the last 1,024, to answer a peer that missed the
-last word.
+cleanly is its key, to answer a peer that missed the last word: for each
+id as many as `max_streams:`, for the last 1,024 ids.
+
+**Its handler counts.** The stream has its place in `max_streams:` until
+its handler has returned, so a peer that opens and resets in a loop is
+refused `:busy` and never has more handlers running than streams. A
+handler still running after a reset is stopped once a pause's time has
+passed (at least 5 seconds); one whose stream ended cleanly runs to its
+own end.
 
 | While it is paused | Then |
 |---|---|
@@ -476,7 +483,7 @@ last word.
 | a side calls `close/1` or `reset/2` | it returns `:ok`, and the other side hears on the next leg, after the bytes before it |
 | the owner exits or crashes | as in 7: the other side hears on the next leg |
 | the connection ends again before both sides have spoken | nothing is lost by it: the next leg starts from the same offsets |
-| the last frames of the connection that ended are read after the next is up | they are let go: a stream never goes back to an older connection |
+| the last frames of the connection that ended are read after the next is up | they are let go: a stream never goes back to an older connection, and has one leg on each |
 | the other side comes back as a build that speaks only revision 6 | it can't be asked, so the stream waits out its time and ends |
 
 **With an older peer.** The frames that open a leg are revision 7. On a

@@ -332,6 +332,9 @@ defmodule Tether.Peer do
       # window each stream holds of the listener's budget.
       stream_tasks: %{},
       stream_pids: %{},
+      # Legs of kept streams given up before they were decided on, which
+      # their keepers have not yet let go.
+      letting_go: 0,
       stream_held: %{},
       # Events an effect gave rise to, taken once the effects are done;
       # and how the callback that is running is to return.
@@ -479,12 +482,21 @@ defmodule Tether.Peer do
 
   defp effect({:kill_stream_handler, conn, id}, state) do
     case state.stream_pids do
-      %{{^conn, ^id} => :kept} -> Keepers.cancelled(state.opts.keepers, self(), conn, id)
-      %{{^conn, ^id} => pid} -> stop_task(state, pid)
-      _ -> :ok
-    end
+      %{{^conn, ^id} => :kept} ->
+        Keepers.cancelled(state.opts.keepers, conn, id)
+        %{state | letting_go: state.letting_go + 1}
 
-    state
+      %{{^conn, ^id} => {:kept, keeper}} ->
+        GenServer.cast(keeper, {:cancelled, self(), conn, id})
+        state
+
+      %{{^conn, ^id} => pid} ->
+        stop_task(state, pid)
+        state
+
+      _ ->
+        state
+    end
   end
 
   # A leg of a stream that outlives its connection (`Tether.Resume`): not
@@ -519,6 +531,7 @@ defmodule Tether.Peer do
     pids =
       case state.stream_pids do
         %{{^conn, ^id} => :kept} -> Map.delete(state.stream_pids, {conn, id})
+        %{{^conn, ^id} => {:kept, _}} -> Map.delete(state.stream_pids, {conn, id})
         pids -> pids
       end
 
@@ -1237,6 +1250,28 @@ defmodule Tether.Peer do
   defp info({:tether_stream_decided, conn, id, decision}, state),
     do: done(step(state, {:stream_decided, conn, id, decision}))
 
+  # Who keeps a stream that outlives its connection has, on one of its
+  # legs. One that was given up meanwhile is told so.
+  defp info({:tether_stream_kept, conn, id, decision}, state) do
+    state =
+      case {decision, state.stream_pids} do
+        {{:accept, keeper}, %{{^conn, ^id} => :kept}} ->
+          put_in(state.stream_pids[{conn, id}], {:kept, keeper})
+
+        {{:accept, keeper}, _} ->
+          GenServer.cast(keeper, {:unheard, self(), conn, id})
+          state
+
+        _ ->
+          state
+      end
+
+    done(step(state, {:stream_decided, conn, id, decision}))
+  end
+
+  defp info(:tether_stream_let_go, state),
+    do: done(%{state | letting_go: state.letting_go - 1})
+
   # The cast running is the oldest handed to the inbox and not handled.
   defp info({:cast_timeout, clock} = tag, state) do
     name =
@@ -1486,6 +1521,12 @@ defmodule Tether.Peer do
 
   # ---- streams that outlive a connection (Tether.Stream.Keepers) ----
 
+  # One that opens and gives up without end is refused until what it gave
+  # up has been let go.
+  defp kept(%{letting_go: n, opts: %{max_streams: most}} = state, _, conn, id, _, _)
+       when n >= most,
+       do: follow(state, {:stream_decided, conn, id, {:refuse, Codec.encode(:busy)}})
+
   defp kept(state, what, conn, id, window, asked) do
     case Budget.take(state.opts.budget, window) do
       :ok ->
@@ -1508,7 +1549,10 @@ defmodule Tether.Peer do
   # them. A client's are its own, from the first stream that needs them.
   defp keepers(%{opts: %{keepers: nil}} = state) do
     {:ok, {pid, _id}} =
-      Tether.Peer.Supervisor.start(state.supervisor, Keepers.child_spec({nil, nil}))
+      Tether.Peer.Supervisor.start(
+        state.supervisor,
+        Keepers.child_spec({nil, nil, state.opts.hibernate_after})
+      )
 
     %{state | opts: %{state.opts | keepers: pid}}
   end

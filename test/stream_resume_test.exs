@@ -17,6 +17,17 @@ defmodule Tether.StreamResumeTest.Handler do
      end}
   end
 
+  # Never looks at it.
+  def handle_stream(:deaf, _peer), do: {:accept, fn _stream -> Process.sleep(:infinity) end}
+
+  # Decides when it is told to.
+  def handle_stream(:ask, peer) do
+    send(peer.assigns.test, {:asked, self()})
+    receive do: (:accept -> {:accept, fn _stream -> Process.sleep(:infinity) end})
+  end
+
+  def handle_stream({:hold, _much}, peer), do: handle_stream(:hold, peer)
+
   # Reads to the end, and says how much, and its hash.
   def handle_stream(:sink, peer) do
     {:accept,
@@ -69,7 +80,7 @@ defmodule Tether.StreamResumeTest do
 
   alias Tether.Stream
   alias Tether.StreamResumeTest.Handler
-  alias Tether.Test.Proxy
+  alias Tether.Test.{Proxy, Wire}
 
   @window 65_536
   @wait 15_000
@@ -188,8 +199,13 @@ defmodule Tether.StreamResumeTest do
   defp kept(pid), do: :sys.get_state(pid).keepers |> Map.values() |> Enum.filter(& &1.live)
   defp ours(c), do: :sys.get_state(c).opts.keepers
 
-  # Nothing is kept on either side, and a listener's budget is whole.
+  # The handlers of the streams a side keeps.
+  defp handlers(keepers), do: Task.Supervisor.children(:sys.get_state(keepers).tasks)
+
+  # Once its handlers have returned, nothing is kept on either side, and a
+  # listener's budget is whole.
   defp assert_nothing_kept(%{client: c, listener: l} = pair) do
+    for side <- [ours(c), keepers(pair)], side, pid <- handlers(side), do: send(pid, :return)
     assert eventually(fn -> kept(ours(c)) == [] and kept(keepers(pair)) == [] end, @wait)
     assert eventually(fn -> {:ok, %{held_bytes: 0}} = Tether.listener_info(l) end, @wait)
   end
@@ -753,7 +769,7 @@ defmodule Tether.StreamResumeTest do
     test "max_streams counts those that are paused, on both sides, by identity" do
       %{client: c} = pair = pair(server: [max_streams: 2])
       {_s1, _, _} = held(c)
-      {s2, _, _} = held(c)
+      {s2, second, _} = held(c)
       part(pair)
       assert_receive {:theirs, :paused}, @wait
       rejoin(pair)
@@ -762,6 +778,11 @@ defmodule Tether.StreamResumeTest do
       assert_receive {:theirs, :resumed}, @wait
       assert {:error, {:refused, :busy}} = Stream.open(c, :hold, resume: 1_000)
       :ok = Stream.reset(s2)
+      assert_receive {:theirs, {:closed, _}}, @wait
+
+      # Its place is its handler's until that has returned.
+      assert {:error, {:refused, :busy}} = Stream.open(c, :hold, resume: 1_000)
+      send(second, :return)
 
       assert eventually(
                fn -> match?({:ok, _}, Stream.open(c, :hold, resume: 1_000)) end,
@@ -779,6 +800,301 @@ defmodule Tether.StreamResumeTest do
       assert_receive {:tether_stream, ^stream, {:closed, {:reset, :owner_down}}}, @wait
       assert_nothing_kept(pair)
     end
+  end
+
+  # A client that says what an honest one doesn't: frames as they are.
+  describe "from a client that keeps to no rules" do
+    @mb 1_048_576
+
+    defp raw(port, id \\ "c") do
+      {socket, {:ready, _}} = Wire.handshake(port, protocol: "resume", hello: %{"id" => id})
+      :inet.setopts(socket, nodelay: true)
+      socket
+    end
+
+    defp listener(opts \\ []) do
+      test = self()
+
+      {:ok, l} =
+        Tether.listen(
+          opts ++
+            [
+              transport: :tcp,
+              anyone: true,
+              port: 0,
+              protocol: "resume",
+              handler: Handler,
+              authenticate: fn hello -> {:ok, hello["id"], %{test: test}} end
+            ]
+        )
+
+      on_exit(fn -> Tether.stop(l) end)
+      {Tether.address(l), keepers(%{listener: l})}
+    end
+
+    defp hello(got \\ 0, read \\ 0, ms \\ 30_000), do: <<got::64, read::64, @mb::32, ms::32>>
+
+    defp keep(socket, id, key, open \\ :hold, hello \\ hello()),
+      do: Wire.send_term(socket, {:keep, id, Tether.Codec.encode(open), @mb, <<key::128>>, hello})
+
+    defp resume(socket, id, key),
+      do: Wire.send_term(socket, {:resume, id, @mb, <<key::128>>, hello()})
+
+    defp until(socket, wanted) do
+      {:ok, frame} = Wire.recv_term(socket, @wait)
+      if wanted.(frame), do: frame, else: until(socket, wanted)
+    end
+
+    defp answered(socket, id) do
+      until(socket, &(elem(&1, 0) in [:accept, :refuse] and elem(&1, 1) == id))
+    end
+
+    defp refused({:refuse, _id, why}), do: Stream.reason(why)
+    defp refused(other), do: other
+
+    defp keeper(keepers) do
+      [pid] = Map.keys(:sys.get_state(keepers).keepers)
+      pid
+    end
+
+    test "an end, a reset or a word said twice on a leg ends the stream" do
+      {port, keepers} = listener()
+
+      for {twice, key} <- [{<<2, 2>>, 1}, {<<3, 0::16, 3, 0::16>>, 2}] do
+        socket = raw(port)
+        keep(socket, 1, key)
+        assert {:accept, 1, _} = answered(socket, 1)
+        assert_receive {:holding, handler, _}, @wait
+        mref = Process.monitor(handler)
+        Wire.send_term(socket, {:bytes, 1, twice})
+        assert {:reset, 1, _} = until(socket, &match?({:reset, 1, _}, &1))
+        assert_receive {:DOWN, ^mref, _, _, _}, @wait
+        assert eventually(fn -> kept(keepers) == [] end, @wait)
+        :gen_tcp.close(socket)
+      end
+    end
+
+    test "a window of pieces of a byte is held as a window of bytes" do
+      {port, keepers} = listener()
+      socket = raw(port)
+      keep(socket, 1, 1)
+      assert {:accept, 1, _} = answered(socket, 1)
+      pid = keeper(keepers)
+      pieces = :binary.copy(<<0, 1::32, 7>>, 10_000)
+      spawn_link(fn -> until(socket, fn _ -> false end) end)
+
+      for i <- 1..50 do
+        Wire.send_term(socket, {:bytes, 1, pieces})
+        # Taken off the leg, so within its window too.
+        assert eventually(fn -> :sys.get_state(pid).r.unread_bytes == i * 10_000 end, @wait)
+      end
+
+      :erlang.garbage_collect(pid)
+      {:memory, heap} = Process.info(pid, :memory)
+      {:binary, refs} = Process.info(pid, :binary)
+      held = refs |> Enum.uniq_by(&elem(&1, 0)) |> Enum.map(&elem(&1, 1)) |> Enum.sum()
+      # As a list of pieces it was over 30 MB. (A binary grows by doubling.)
+      assert heap + held < 3_000_000
+    end
+
+    test "what a stream was opened with is not held for as long as it is" do
+      {port, keepers} = listener()
+      socket = raw(port)
+      keep(socket, 1, 1, {:hold, :binary.copy("x", 900_000)})
+      assert {:accept, 1, _} = answered(socket, 1)
+      pid = keeper(keepers)
+      assert Tether.Codec.named(:sys.get_state(pid).open) == :hold
+      :erlang.garbage_collect(pid)
+      {:binary, refs} = Process.info(pid, :binary)
+      assert Enum.sum(for {_, size, _} <- refs, do: size) < 100_000
+    end
+
+    test "a stream reset has its place until its handler returns, and that not for ever" do
+      {port, keepers} = listener(max_streams: 3)
+      socket = raw(port)
+
+      for key <- 1..3 do
+        id = 2 * key - 1
+        keep(socket, id, key, :deaf, hello(0, 0, 100))
+        assert {:accept, ^id, _} = answered(socket, id)
+        Wire.send_term(socket, {:bytes, id, <<3, 0::16>>})
+        assert {:end, ^id} = until(socket, &(&1 == {:end, id}))
+        Wire.send_term(socket, {:end, id})
+      end
+
+      keep(socket, 7, 4, :deaf)
+      assert refused(answered(socket, 7)) == :busy
+      assert length(handlers(keepers)) == 3
+      # Stopped after five seconds, the least a handler is given.
+      assert eventually(fn -> handlers(keepers) == [] end, @wait)
+      assert eventually(fn -> kept(keepers) == [] end, @wait)
+      keep(socket, 9, 5)
+      assert {:accept, 9, _} = answered(socket, 9)
+    end
+
+    test "a second leg on one connection is refused, and the owner hears nothing" do
+      {port, _keepers} = listener()
+      socket = raw(port)
+      keep(socket, 1, 1)
+      assert {:accept, 1, _} = answered(socket, 1)
+      assert_receive {:holding, handler, _}, @wait
+
+      for id <- 3..21//2 do
+        resume(socket, id, 1)
+        assert refused(answered(socket, id)) == :busy
+      end
+
+      Wire.send_term(socket, {:bytes, 1, <<0, 2::32, "hi">>})
+      assert there(handler, &read(&1, 2)) == "hi"
+      refute_received {:theirs, _}
+    end
+
+    test "streams opened and reset without end wait in no queue" do
+      {port, keepers} = listener(max_streams: 4)
+      socket = raw(port)
+      :ok = :sys.suspend(keepers)
+      test = self()
+
+      spawn_link(fn ->
+        until(socket, fn
+          {:refuse, id, why} -> send(test, {:refused, id, Stream.reason(why)}) == :never
+          _ -> false
+        end)
+      end)
+
+      for i <- 0..999 do
+        keep(socket, 2 * i + 1, i, :deaf)
+        Wire.send_term(socket, {:reset, 2 * i + 1, "x"})
+      end
+
+      # Refused by the peer itself, while its keepers do nothing.
+      assert_receive {:refused, 1_999, :busy}, @wait
+      {:message_queue_len, waiting} = Process.info(keepers, :message_queue_len)
+      # What it asked for and gave up, and that its connection is up.
+      assert waiting <= 2 * 4 + 1
+      :ok = :sys.resume(keepers)
+      assert eventually(fn -> handlers(keepers) == [] and kept(keepers) == [] end, @wait)
+      assert %{legs: legs} = :sys.get_state(keepers)
+      assert legs == %{}
+      # And once they were let go, a stream is taken as any.
+      keep(socket, 2_001, 1_000)
+      assert_receive {:holding, _, _}, @wait
+    end
+
+    test "one given up just as it is accepted is over, for its other side was never told" do
+      {port, keepers} = listener()
+      socket = raw(port)
+      keep(socket, 1, 1, :ask)
+      assert_receive {:asked, handler}, @wait
+      mref = Process.monitor(handler)
+      [peer] = Map.keys(:sys.get_state(keepers).legs) |> Enum.map(&elem(&1, 0))
+      waiting = fn -> elem(Process.info(peer, :message_queue_len), 1) end
+      :ok = :sys.suspend(peer)
+      Wire.send_term(socket, {:reset, 1, "x"})
+      assert eventually(fn -> waiting.() > 0 end)
+      send(handler, :accept)
+      assert eventually(fn -> not :sys.get_state(keeper(keepers)).deciding end)
+      :ok = :sys.resume(peer)
+      assert_receive {:DOWN, ^mref, :process, _, _}, @wait
+      assert eventually(fn -> kept(keepers) == [] end)
+    end
+
+    test "one id's streams don't push out what is remembered of another's" do
+      {port, keepers} = listener(max_streams: 2)
+
+      over = fn socket, id, key ->
+        keep(socket, id, key)
+        assert {:accept, ^id, _} = answered(socket, id)
+        assert_receive {:holding, handler, _}, @wait
+        Wire.send_term(socket, {:bytes, id, <<3, 0::16>>})
+        assert {:end, ^id} = until(socket, &(&1 == {:end, id}))
+        Wire.send_term(socket, {:end, id})
+        send(handler, :return)
+        assert eventually(fn -> kept(keepers) == [] end, @wait)
+      end
+
+      mine = raw(port, "mine")
+      over.(mine, 1, 1)
+      other = raw(port, "other")
+      for i <- 0..9, do: over.(other, 2 * i + 1, 100 + i)
+
+      # Each has its own, and no more of them than it may have streams.
+      %{over: remembered} = :sys.get_state(keepers)
+      assert %{{:id, "mine"} => {_, [_]}, {:id, "other"} => {_, [_, _]}} = remembered
+
+      # As if the last word had been lost with the connection.
+      :gen_tcp.close(mine)
+      mine = raw(port, "mine")
+      resume(mine, 1, 1)
+      assert refused(answered(mine, 1)) == :done
+      resume(mine, 3, 100)
+      assert refused(answered(mine, 3)) == :gone
+    end
+
+    test "a leg asked of a stream just as it ends is answered" do
+      {port, keepers} = listener()
+      socket = raw(port)
+      keep(socket, 1, 1, :sink)
+      assert {:accept, 1, _} = answered(socket, 1)
+      Wire.send_term(socket, {:bytes, 1, <<2>>})
+      # Its handler has read to the end and returned.
+      assert_receive {:sunk, 0, _}, @wait
+      pid = keeper(keepers)
+      assert eventually(fn -> :sys.get_state(pid).handler == nil end, @wait)
+      :ok = :sys.suspend(pid)
+      Wire.send_term(socket, {:bytes, 1, <<4>>})
+
+      assert eventually(fn ->
+               Process.info(pid, :message_queue_len) != {:message_queue_len, 0}
+             end)
+
+      :gen_tcp.close(socket)
+      # Its cut is in the queue too, so the stream is over and gone before
+      # what is asked next is read.
+      assert eventually(fn -> Process.info(pid, :message_queue_len) > {:message_queue_len, 1} end)
+      socket = raw(port)
+      resume(socket, 1, 1)
+      assert eventually(fn -> map_size(:sys.get_state(keepers).legs) == 1 end)
+      :ok = :sys.resume(pid)
+      assert refused(answered(socket, 1)) == :done
+      assert eventually(fn -> :sys.get_state(keepers).legs == %{} end)
+    end
+
+    test "a leg whose keeper dies before it answers is refused, whatever it was" do
+      {port, keepers} = listener()
+      socket = raw(port)
+      keep(socket, 1, 1)
+      assert {:accept, 1, _} = answered(socket, 1)
+      pid = keeper(keepers)
+      :gen_tcp.close(socket)
+      socket = raw(port)
+      :ok = :sys.suspend(pid)
+      resume(socket, 1, 1)
+      assert eventually(fn -> map_size(:sys.get_state(keepers).legs) == 1 end)
+      Process.exit(pid, :kill)
+      assert refused(answered(socket, 1)) == :gone
+    end
+  end
+
+  test "an open accepted by a side that never says hello ends when its time does" do
+    {:ok, listening} = :gen_tcp.listen(0, [:binary, packet: 4, active: false, ip: {127, 0, 0, 1}])
+    {:ok, port} = :inet.port(listening)
+    test = self()
+
+    spawn_link(fn ->
+      {:ok, socket} = :gen_tcp.accept(listening)
+      Wire.welcome(socket)
+      Wire.send_term(socket, Wire.ready())
+      {:keep, id, _, _, _, _} = until(socket, &match?({:keep, _, _, _, _, _}, &1))
+      Wire.send_term(socket, {:accept, id, @window})
+      send(test, until(socket, &match?({:reset, ^id, _}, &1)))
+    end)
+
+    c = client(port, "c")
+    assert {:error, :timeout} = Stream.open(c, :hold, timeout: 300, resume: 30_000)
+    assert_receive {:reset, 1, _}, @wait
+    assert eventually(fn -> :sys.get_state(ours(c)).keepers == %{} end)
+    assert {:ok, []} = Tether.streams(c)
   end
 
   test "resume: must be a time, and an option it doesn't know is refused" do

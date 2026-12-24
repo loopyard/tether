@@ -40,6 +40,8 @@ defmodule Tether.Resume do
   @max_offset 0xFFFFFFFFFFFFFFFF
   @max_reason 1_024
   @hello_bytes 24
+  # The most bytes of small sends held as one.
+  @joined 4_096
 
   @type t :: map()
   @type what :: :end | :reset
@@ -83,12 +85,19 @@ defmodule Tether.Resume do
       read: 0,
       # What this side last said it had read.
       told: 0,
-      unread: [],
+      # One binary, appended to: a piece may be a byte, and a list of a
+      # window of those would be many windows.
+      unread: "",
       unread_bytes: 0,
       their_end: false,
       their_reset: nil,
-      # The other side's :end or :reset, to be told they came.
-      owes: []
+      # Which of :end, :reset and {:done, _} the other side said on this
+      # leg, each once at most.
+      heard: [],
+      # The other side's :end or :reset, to be told they came, and which
+      # it was told of on this leg.
+      owes: [],
+      answered: []
     }
   end
 
@@ -101,14 +110,15 @@ defmodule Tether.Resume do
   def hello(r), do: {<<r.got::64, r.read::64, r.window::32, r.ms::32>>, %{r | told: r.read}}
 
   @doc """
-  Whether a leg on connection `at` is older than one this side has had, on
-  connection `newest`. Each connection of a listener's client has a
+  Whether a leg on connection `at` is no newer than the last this side has
+  had, on connection `newest`: a connection carries one leg of a stream.
+  Each connection of a listener's client has a
   process of its own there, so one that has ended can still have its last
   frame to say after the next is up: acted on, it would take the stream
   back to a leg that is gone.
   """
   @spec stale?(at, at) :: boolean() when at: term()
-  def stale?(newest, at), do: at < newest
+  def stale?(newest, at), do: at <= newest
 
   @doc "The bytes of a hello."
   @spec hello_bytes() :: pos_integer()
@@ -138,7 +148,9 @@ defmodule Tether.Resume do
            waiting: drop(all, from - r.held_from),
            upto: read + r.window,
            said: [],
-           owes: owed(r)
+           heard: [],
+           owes: owed(r),
+           answered: []
        }}
     else
       {:error, :broken}
@@ -180,7 +192,18 @@ defmodule Tether.Resume do
       {bytes, r}
     else
       <<now::binary-size(^n), rest::binary>> = bytes
-      {rest, %{r | taken_in: r.taken_in + n, waiting: :queue.in(now, r.waiting)}}
+      {rest, %{r | taken_in: r.taken_in + n, waiting: join(r.waiting, now)}}
+    end
+  end
+
+  # Small sends one after another are held as one, not as many.
+  defp join(waiting, now) do
+    case :queue.out_r(waiting) do
+      {{:value, last}, rest} when byte_size(last) + byte_size(now) <= @joined ->
+        :queue.in(<<last::binary, now::binary>>, rest)
+
+      _ ->
+        :queue.in(now, waiting)
     end
   end
 
@@ -193,7 +216,7 @@ defmodule Tether.Resume do
   the other side sent and no one read is dropped, and so is what comes.
   """
   @spec abort(t(), binary()) :: t()
-  def abort(r, reason), do: %{r | reset: reason, unread: [], unread_bytes: 0, read: r.got}
+  def abort(r, reason), do: %{r | reset: reason, unread: "", unread_bytes: 0, read: r.got}
 
   @doc """
   What to say next on this leg, at most `most` bytes of the stream in it:
@@ -202,7 +225,7 @@ defmodule Tether.Resume do
   @spec next(t(), pos_integer()) :: {said(), t()} | nil
   def next(r, most) do
     cond do
-      r.owes != [] -> {{:done, hd(r.owes)}, %{r | owes: tl(r.owes)}}
+      r.owes != [] -> {{:done, hd(r.owes)}, answer(r, hd(r.owes))}
       # It reset the stream: it wants nothing more.
       r.their_reset != nil -> nil
       tell?(r) -> {{:taken, r.read}, %{r | told: r.read}}
@@ -212,6 +235,8 @@ defmodule Tether.Resume do
       true -> nil
     end
   end
+
+  defp answer(r, what), do: %{r | owes: tl(r.owes), answered: [what | r.answered]}
 
   # Once half the window has been read since it was last said.
   defp tell?(r), do: not r.their_end and r.read - r.told >= max(1, div(r.window, 2))
@@ -272,27 +297,49 @@ defmodule Tether.Resume do
       else: {:error, :broken}
   end
 
-  # Said again on each leg until it is acknowledged: a second is the first.
-  def came(r, :end), do: {:ok, %{r | their_end: true, owes: r.owes ++ [:end]}}
+  # Said again on each leg until it is acknowledged, and once on each: a
+  # second is no honest side's.
+  def came(r, :end) do
+    with {:ok, r} <- hear(r, :end), do: {:ok, owe(%{r | their_end: true}, :end)}
+  end
 
   def came(r, {:reset, reason}) do
-    {:ok,
-     let_go(
-       %{r | their_reset: r.their_reset || reason, owes: r.owes ++ [:reset]},
-       r.taken_in
-     )}
+    with {:ok, r} <- hear(r, :reset) do
+      r = owe(%{r | their_reset: r.their_reset || reason}, :reset)
+      {:ok, let_go(r, r.taken_in)}
+    end
   end
 
   # It has this side's end, and so every byte before it. It may have had
   # it on an earlier leg, and say so before this side has said it again.
-  def came(r, {:done, what}) do
-    if :lists.member(what, r.ever),
-      do: {:ok, let_go(%{r | acked: [what | r.acked]}, r.taken_in)},
-      else: {:error, :broken}
+  def came(r, {:done, what} = done) do
+    if :lists.member(what, r.ever) do
+      with {:ok, r} <- hear(r, done) do
+        acked = if :lists.member(what, r.acked), do: r.acked, else: [what | r.acked]
+        {:ok, let_go(%{r | acked: acked}, r.taken_in)}
+      end
+    else
+      {:error, :broken}
+    end
   end
 
-  defp kept(r, bytes, n),
-    do: %{r | got: r.got + n, unread: [r.unread, bytes], unread_bytes: r.unread_bytes + n}
+  defp hear(r, what) do
+    if :lists.member(what, r.heard),
+      do: {:error, :broken},
+      else: {:ok, %{r | heard: [what | r.heard]}}
+  end
+
+  # The other side is told once on each leg that its end or reset came.
+  defp owe(r, what) do
+    if :lists.member(what, r.owes) or :lists.member(what, r.answered),
+      do: r,
+      else: %{r | owes: r.owes ++ [what]}
+  end
+
+  defp kept(r, bytes, n) do
+    unread = <<r.unread::binary, bytes::binary>>
+    %{r | got: r.got + n, unread: unread, unread_bytes: r.unread_bytes + n}
+  end
 
   # Holds nothing before the offset `to` any more.
   defp let_go(r, to) when to <= r.held_from, do: r
@@ -324,8 +371,8 @@ defmodule Tether.Resume do
   defp skip([], 0), do: []
 
   @doc "All that came and was not read, taken: `{bytes, r}`."
-  @spec take(t()) :: {iodata(), t()}
-  def take(r), do: {r.unread, %{r | unread: [], unread_bytes: 0, read: r.got}}
+  @spec take(t()) :: {binary(), t()}
+  def take(r), do: {r.unread, %{r | unread: "", unread_bytes: 0, read: r.got}}
 
   @doc "Bytes this side holds that the other may not have read."
   @spec held(t()) :: non_neg_integer()

@@ -18,7 +18,14 @@ defmodule Tether.Stream.Keepers do
   #
   # What is held is bounded: `max_streams:` of them to an id, whether or
   # not connected, and on a listener the two windows of each are taken
-  # from `max_listener_bytes:`.
+  # from `max_listener_bytes:`. A stream has its place until its handler
+  # has returned.
+  #
+  # So is what waits here to be done. A peer asks of at most `max_streams:`
+  # legs at once, and is told (`:tether_stream_let_go`) when one it no
+  # longer wants has been let go, before which it asks no more than as many
+  # again (`Tether.Peer`): a client that opens and resets without end is
+  # refused `:busy`, and fills no queue.
   use GenServer
 
   alias Tether.Codec
@@ -29,8 +36,9 @@ defmodule Tether.Stream.Keepers do
   # most as many as `Tether.Streams` keeps reasons.
   @kept 32
   # Keys of streams that were over, for the other side to be told so if
-  # this side's word of it was lost.
-  @kept_keys 1_024
+  # this side's word of it was lost: for each id as many as it may have
+  # streams, so that no other can push them out, and for so many ids.
+  @kept_scopes 1_024
 
   @doc false
   @spec child_spec(term()) :: Supervisor.child_spec()
@@ -43,19 +51,44 @@ defmodule Tether.Stream.Keepers do
     }
   end
 
-  @doc "`name` or nil, and the process to say it has started (a listener's registrar), or nil."
-  @spec start_link({GenServer.name() | nil, GenServer.server() | nil}) :: GenServer.on_start()
-  def start_link({name, watcher}),
-    do: GenServer.start_link(__MODULE__, watcher, if(name, do: [name: name], else: []))
+  @doc """
+  `name` or nil, the process to say it has started (a listener's
+  registrar) or nil, and `hibernate_after:`.
+  """
+  @spec start_link({GenServer.name() | nil, GenServer.server() | nil, timeout()}) ::
+          GenServer.on_start()
+  def start_link({name, watcher, hibernate_after}) do
+    options = [hibernate_after: hibernate_after] ++ if(name, do: [name: name], else: [])
+    GenServer.start_link(__MODULE__, watcher, options)
+  end
 
   @doc "A leg the other side opened, for a new stream (`:accept`) or one kept here (`:resume`)."
   @spec asked(GenServer.server(), :accept | :resume, map()) :: :ok
   def asked(keepers, what, asked), do: GenServer.cast(keepers, {what, asked})
 
-  @doc "The other side gave up on a leg, or its connection ended."
-  @spec cancelled(GenServer.server(), pid(), integer(), pos_integer()) :: :ok
-  def cancelled(keepers, peer, conn, id),
-    do: GenServer.cast(keepers, {:cancelled, peer, conn, id})
+  @doc """
+  The other side gave up on a leg not yet decided on, or its connection
+  ended. The calling peer is sent `:tether_stream_let_go` once that is seen
+  to. (Of a leg that was accepted, its peer tells who did.)
+  """
+  @spec cancelled(GenServer.server(), integer(), pos_integer()) :: :ok
+  def cancelled(keepers, conn, id),
+    do: GenServer.cast(keepers, {:cancelled, self(), conn, id})
+
+  @doc "What a leg is known by, on this side."
+  @spec leg(map()) :: {pid(), integer(), pos_integer()}
+  def leg(%{peer: peer, conn: conn, id: id}), do: {peer, conn, id}
+
+  @doc "A keeper has decided on a leg, and says so to its peer itself."
+  @spec decided(pid(), map()) :: :ok
+  def decided(keepers, asked), do: GenServer.cast(keepers, {:decided, leg(asked)})
+
+  @doc "What was decided on a leg, said to its peer: `{:accept, keeper}` or `{:refuse, reason}`."
+  @spec answer(map(), {:accept, pid()} | {:refuse, binary()}) :: :ok
+  def answer(%{peer: peer, conn: conn, id: id}, decision) do
+    send(peer, {:tether_stream_kept, conn, id, decision})
+    :ok
+  end
 
   @doc "A connection to `scope` is up: of two, the one with the greater `at` is the newer."
   @spec up(GenServer.server(), term(), pid(), {integer(), integer()}) :: :ok
@@ -85,13 +118,19 @@ defmodule Tether.Stream.Keepers do
        tasks: tasks,
        sup: sup,
        # Each keeper: its stream's scope and key, its side, what it holds
-       # of the listener's budget (nil once it holds nothing), and what to
-       # say if it dies before it has answered.
+       # of the listener's budget (nothing once not `live`), and whom to
+       # tell if it dies before it has answered.
        keepers: %{},
+       # And those of each scope.
+       scopes: %{},
+       # Which keeper is to decide on each leg not yet decided on.
+       legs: %{},
        # Those the other side opened, by scope and key.
        keys: %{},
-       over: MapSet.new(),
-       over_order: :queue.new(),
+       # The keys of each scope's streams that were over, the last first,
+       # and when the last of them was.
+       over: %{},
+       clock: 0,
        drained: :queue.new()
      }}
   end
@@ -128,20 +167,29 @@ defmodule Tether.Stream.Keepers do
 
   def handle_cast({:resume, %{scope: scope, key: key} = asked}, state) do
     case state.keys do
-      %{{^scope, ^key} => pid} -> GenServer.cast(pid, {:resume, asked})
-      _ -> refuse(asked, if({scope, key} in state.over, do: :done, else: :gone))
+      %{{^scope, ^key} => pid} ->
+        GenServer.cast(pid, {:resume, asked})
+        {:noreply, put_in(state.legs[leg(asked)], {pid, :resume})}
+
+      _ ->
+        refuse(asked, if(over?(state, scope, key), do: :done, else: :gone))
+        {:noreply, state}
     end
-
-    {:noreply, state}
   end
 
-  def handle_cast({:cancelled, _peer, _conn, _id} = cancelled, state) do
-    for {pid, %{side: :accepted}} <- state.keepers, do: GenServer.cast(pid, cancelled)
-    {:noreply, state}
+  def handle_cast({:cancelled, peer, conn, id} = cancelled, state) do
+    {found, legs} = Map.pop(state.legs, {peer, conn, id})
+    with {pid, _what} <- found, do: GenServer.cast(pid, cancelled)
+    send(peer, :tether_stream_let_go)
+    {:noreply, %{state | legs: legs}}
   end
+
+  def handle_cast({:decided, leg}, state),
+    do: {:noreply, %{state | legs: Map.delete(state.legs, leg)}}
 
   def handle_cast({:up, scope, peer, at}, state) do
-    for {pid, %{side: :opened, scope: ^scope}} <- state.keepers,
+    for pid <- Map.get(state.scopes, scope, []),
+        state.keepers[pid].side == :opened,
         do: GenServer.cast(pid, {:up, peer, at})
 
     {:noreply, state}
@@ -149,8 +197,8 @@ defmodule Tether.Stream.Keepers do
 
   def handle_cast({:over, pid}, state) do
     case state.keepers do
-      %{^pid => %{side: :accepted, scope: scope, key: key}} ->
-        {:noreply, state |> forget_key(pid) |> remember({scope, key})}
+      %{^pid => %{side: :accepted} = keeper} ->
+        {:noreply, state |> forget_key(pid) |> remember(keeper)}
 
       _ ->
         {:noreply, state}
@@ -179,10 +227,32 @@ defmodule Tether.Stream.Keepers do
     # One that crashed before it answered: whoever waits is told. One
     # that has answered has been heard, and this is dropped.
     if keeper.from, do: GenServer.reply(keeper.from, {:error, :interrupted})
-    if keeper.leg, do: refuse(keeper.leg, :raised)
+    {left, legs} = Map.split_with(state.legs, fn {_leg, {of, _what}} -> of == pid end)
+
+    # Legs it had not decided on: its first, if it crashed, or one that
+    # came as its stream ended.
+    for {{peer, conn, id}, {_pid, what}} <- left do
+      why =
+        cond do
+          what == :accept -> :raised
+          over?(state, keeper.scope, keeper.key) -> :done
+          true -> :gone
+        end
+
+      refuse(%{peer: peer, conn: conn, id: id}, why)
+    end
+
     state = state |> give(pid) |> forget_key(pid)
+
+    scopes =
+      case List.delete(state.scopes[keeper.scope], pid) do
+        [] -> Map.delete(state.scopes, keeper.scope)
+        pids -> Map.put(state.scopes, keeper.scope, pids)
+      end
+
     drained = :queue.filter(&(&1 != pid), state.drained)
-    {:noreply, %{state | keepers: Map.delete(state.keepers, pid), drained: drained}}
+    keepers = Map.delete(state.keepers, pid)
+    {:noreply, %{state | keepers: keepers, scopes: scopes, legs: legs, drained: drained}}
   end
 
   # Either supervisor ending takes this, and so every stream, with it.
@@ -212,7 +282,8 @@ defmodule Tether.Stream.Keepers do
   defp start(state, asked) do
     held = 2 * asked.window
     scope = asked.scope
-    open = Enum.count(state.keepers, fn {_, k} -> k.scope == scope and k.live end)
+    ours = Map.get(state.scopes, scope, [])
+    open = Enum.count(ours, &state.keepers[&1].live)
 
     with true <- open < asked.limit,
          :ok <- Budget.take(asked.budget, held) do
@@ -224,19 +295,25 @@ defmodule Tether.Stream.Keepers do
         scope: scope,
         key: asked.key,
         side: asked.side,
+        limit: asked.limit,
         live: true,
         held: held,
         budget: asked.budget,
-        from: Map.get(asked, :from),
-        leg: if(asked.side == :accepted, do: Map.take(asked, [:peer, :conn, :id]))
+        from: Map.get(asked, :from)
       }
 
-      keys =
-        if asked.side == :accepted,
-          do: Map.put(state.keys, {scope, asked.key}, pid),
-          else: state.keys
+      state = %{
+        state
+        | keepers: Map.put(state.keepers, pid, keeper),
+          scopes: Map.put(state.scopes, scope, [pid | ours])
+      }
 
-      {:ok, %{state | keepers: Map.put(state.keepers, pid, keeper), keys: keys}}
+      if asked.side == :accepted do
+        keys = Map.put(state.keys, {scope, asked.key}, pid)
+        {:ok, %{state | keys: keys, legs: Map.put(state.legs, leg(asked), {pid, :accept})}}
+      else
+        {:ok, state}
+      end
     else
       _ -> {:error, :busy}
     end
@@ -267,20 +344,27 @@ defmodule Tether.Stream.Keepers do
     end
   end
 
-  defp remember(state, key) do
-    over = MapSet.put(state.over, key)
-    order = :queue.in(key, state.over_order)
+  defp remember(state, %{scope: scope, key: key, limit: limit}) do
+    {_when, keys} = Map.get(state.over, scope, {0, []})
+    over = Map.put(state.over, scope, {state.clock, Enum.take([key | keys], limit)})
 
-    if :queue.len(order) > @kept_keys do
-      {{:value, old}, order} = :queue.out(order)
-      %{state | over: MapSet.delete(over, old), over_order: order}
-    else
-      %{state | over: over, over_order: order}
+    over =
+      if map_size(over) > @kept_scopes do
+        {oldest, _} = Enum.min_by(over, fn {_scope, {at, _keys}} -> at end)
+        Map.delete(over, oldest)
+      else
+        over
+      end
+
+    %{state | over: over, clock: state.clock + 1}
+  end
+
+  defp over?(state, scope, key) do
+    case state.over do
+      %{^scope => {_when, keys}} -> key in keys
+      _ -> false
     end
   end
 
-  defp refuse(%{peer: peer, conn: conn, id: id}, reason) do
-    send(peer, {:tether_stream_decided, conn, id, {:refuse, Codec.encode(reason)}})
-    :ok
-  end
+  defp refuse(asked, reason), do: answer(asked, {:refuse, Codec.encode(reason)})
 end

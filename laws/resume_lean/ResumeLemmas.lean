@@ -23,7 +23,7 @@ def WF (es : List (Term × Term)) (g r d w : Int) (e : Bool) (z : Term) : Prop :
   Term.mapLookup es (.atom "unread_bytes") = some (.integer (g - r)) ∧
   Term.mapLookup es (.atom "their_end") = some (.atom (if e then "true" else "false")) ∧
   Term.mapLookup es (.atom "reset") = some z ∧
-  (∃ t, Term.mapLookup es (.atom "unread") = some t) ∧
+  (∃ b v, Term.mapLookup es (.atom "unread") = some (.bitstring b 0 v)) ∧
   (∃ t, Term.mapLookup es (.atom "their_reset") = some t) ∧
   0 ≤ d ∧ d ≤ r ∧ r ≤ g ∧ 1 ≤ w ∧ (z = .atom "nil" ∨ r = g)
 
@@ -52,6 +52,19 @@ theorem bool_of (x : Term) (h : Erlang.erlang.«is_boolean/1» x = .ok (.atom "t
       · exact ⟨false, by simp [h2]⟩
       · simp [Erlang.erlang.«is_boolean/1», h1, h2] at h
   | _ => simp [Erlang.erlang.«is_boolean/1»] at h
+
+theorem bin_of (x : Term) (h : Erlang.erlang.«is_binary/1» x = .ok (.atom "true")) :
+    ∃ b v, x = .bitstring b 0 v := by
+  cases x with
+  | bitstring b l v =>
+    by_cases k : l = 0
+    · subst k; exact ⟨b, v, rfl⟩
+    · simp [Erlang.erlang.«is_binary/1», k] at h
+  | _ => simp [Erlang.erlang.«is_binary/1»] at h
+
+theorem whole (b : ByteArray) : Term.Bitstring.bitSize b 0 % 8 = 0 := by
+  simp only [Term.Bitstring.bitSize]
+  split <;> simp
 
 theorem ne_nil (x : Term) :
     (x = .atom "nil" ∧ Erlang.erlang.«/=/2» x (.atom "nil") = .ok (.atom "false")) ∨
@@ -116,29 +129,31 @@ theorem side_shape (p : Term) (h : «side?/1» p = .ok (.atom "true")) :
     obtain ⟨i1, a2⟩ := andAlso_true a1; obtain ⟨i2, a3⟩ := andAlso_true a2
     obtain ⟨i3, a4⟩ := andAlso_true a3; obtain ⟨i4, a5⟩ := andAlso_true a4
     obtain ⟨i5, a6⟩ := andAlso_true a5; obtain ⟨i6, a7⟩ := andAlso_true a6
+    obtain ⟨i7, a7⟩ := andAlso_true a7
     obtain ⟨g1, a8⟩ := andAlso_true a7; obtain ⟨g2, a9⟩ := andAlso_true a8
     obtain ⟨g3, b1⟩ := andAlso_true a9
     clear h hk a1 a2 a3 a4 a5 a6 a7 a8 a9
     obtain ⟨g, rfl⟩ := int_of _ i1; obtain ⟨r, rfl⟩ := int_of _ i2
     obtain ⟨d, rfl⟩ := int_of _ i3; obtain ⟨w, rfl⟩ := int_of _ i4
     obtain ⟨u, rfl⟩ := int_of _ i5; obtain ⟨e, rfl⟩ := bool_of _ i6
+    obtain ⟨ub, uv, rfl⟩ := bin_of _ i7
     simp only [Erlang.erlang.«-/2», bind, Except.bind] at b1
     obtain ⟨g4, b2⟩ := andAlso_true b1; obtain ⟨g5, b3⟩ := andAlso_true b2
     have g6 := eq_nil _ _ _ b3
     simp [Term.true, Term.false] at g1 g2 g3 g4 g5
     subst g4
-    exact ⟨es, g, r, d, w, e, reset, rfl, h1, h2, h6, h9, h8, h4, h3, ⟨_, h7⟩, ⟨_, h5⟩,
+    exact ⟨es, g, r, d, w, e, reset, rfl, h1, h2, h6, h9, h8, h4, h3, ⟨_, _, h7⟩, ⟨_, h5⟩,
       g1, g2, g3, g5, g6⟩
   · simp at h
 
 theorem side_true {es : List (Term × Term)} {g r d w : Int} {e : Bool} {z : Term}
     (T : WF es g r d w e z) : «side?/1» (.map es) = .ok (.atom "true") := by
-  obtain ⟨h1, h2, h3, h4, h5, h6, h7, ⟨a, h8⟩, ⟨b, h9⟩, g1, g2, g3, g4, g5⟩ := T
+  obtain ⟨h1, h2, h3, h4, h5, h6, h7, ⟨a, _, h8⟩, ⟨b, h9⟩, g1, g2, g3, g4, g5⟩ := T
   have k := nil_eq z r g g5
   simp at k
   rcases k with k | ⟨k, k'⟩ <;> cases e <;>
     simp [«side?/1», Term.getMapKeys_map, h1, h2, h3, h4, h5, h6, h7, h8, h9, g1, g2, g3, g4, k,
-      Erlang.erlang.«is_boolean/1», Except.orElse, bind, Except.bind] <;>
+      Erlang.erlang.«is_boolean/1», Erlang.erlang.«is_binary/1», Except.orElse, bind, Except.bind] <;>
     simp [k']
 
 theorem upd {es : List (Term × Term)} {k v : Term} (x : Term) (h : Term.mapLookup es k = some v) :
@@ -170,6 +185,7 @@ theorem unread_of {es : List (Term × Term)} {g r d w : Int} {e : Bool} {z : Ter
 /-- What `came/2` gives for `n` bytes: refused, or taken within the window. -/
 theorem came_eq {es : List (Term × Term)} {g r d w : Int} {e : Bool} {z : Term}
     (T : WF es g r d w e z) (bytes : Term) (n : Nat)
+    (hb : ∃ b v, bytes = .bitstring b 0 v)
     (hn : Erlang.erlang.«byte_size/1» bytes = .ok (.integer n)) :
     (∃ why, (why = "broken" ∨ why = "overloaded") ∧
       Elixir.Tether.Resume.«came/2» (.map es) (.tuple #[.atom "bytes", bytes]) =
@@ -177,7 +193,7 @@ theorem came_eq {es : List (Term × Term)} {g r d w : Int} {e : Bool} {z : Term}
     (∃ es' r', g + n ≤ d + w ∧ WF es' (g + n) r' d w e z ∧
       Elixir.Tether.Resume.«came/2» (.map es) (.tuple #[.atom "bytes", bytes]) =
         .ok (.tuple #[.atom "ok", .map es'])) := by
-  obtain ⟨h1, h2, h3, h4, h5, h6, h7, ⟨a, h8⟩, ⟨x, h9⟩, g1, g2, g3, g4, g5⟩ := T
+  obtain ⟨h1, h2, h3, h4, h5, h6, h7, ⟨a, av, h8⟩, ⟨x, h9⟩, g1, g2, g3, g4, g5⟩ := T
   cases e with
   | true =>
     left; refine ⟨"broken", .inl rfl, ?_⟩
@@ -197,22 +213,24 @@ theorem came_eq {es : List (Term × Term)} {g r d w : Int} {e : Bool} {z : Term}
     right
     have c : ¬ d + w < g + n := by omega
     rcases ne_nil z with ⟨rfl, -⟩ | ⟨hz, hz'⟩
-    · refine ⟨Term.mapPut (.atom "unread_bytes") (.integer (g - r + n))
-        (Term.mapPut (.atom "unread") (.list [a, bytes])
+    · obtain ⟨b, bv, rfl⟩ := hb
+      refine ⟨Term.mapPut (.atom "unread_bytes") (.integer (g - r + n))
+        (Term.mapPut (.atom "unread") (.bitstring (a ++ b) 0 (Term.Bitstring.valid_aligned _))
           (Term.mapPut (.atom "got") (.integer (g + n)) es)), r, fits, ?_, ?_⟩
       · have u : g + n - r = g - r + n := by omega
-        refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ⟨.list [a, bytes], ?_⟩, ⟨.atom "nil", ?_⟩,
+        refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ⟨a ++ b, Term.Bitstring.valid_aligned _, ?_⟩, ⟨.atom "nil", ?_⟩,
           g1, g2, by omega, g4, .inl rfl⟩ <;>
           simp [h1, h2, h3, h4, h6, h7, h8, h9, u]
       · simp [Elixir.Tether.Resume.«came/2», ne_atom, Elixir.Tether.Resume.«kept/3», hn,
-          Term.getMapKeys_map, h1, h3, h4, h5, h6, h7, h8, h9, c]
-        rw [upd _ h1]; simp only [bind, Except.bind]
-        rw [upd (v := a) _ (by simp [h8])]; simp only [bind, Except.bind]
+          Term.getMapKeys_map, h1, h3, h4, h5, h6, h7, h8, h9, c, Term.Bitstring.binarySegment,
+          Term.Bitstring.append, whole]
+        rw [upd _ h1]; simp only [bind, Except.bind, and_self, ↓reduceIte]
+        rw [upd (v := .bitstring a 0 av) _ (by simp [h8])]; simp only [bind, Except.bind]
         rw [upd (v := .integer (g - r)) _ (by simp [h5])]
     · refine ⟨Term.mapPut (.atom "read") (.integer (g + n))
         (Term.mapPut (.atom "got") (.integer (g + n)) es), g + n, fits, ?_, ?_⟩
       · have e : r = g := by rcases g5 with h | h; exact absurd h hz; exact h
-        refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ⟨a, ?_⟩, ⟨.atom "nil", ?_⟩, g1, by omega, by omega, g4,
+        refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ⟨a, av, ?_⟩, ⟨.atom "nil", ?_⟩, g1, by omega, by omega, g4,
           .inr rfl⟩ <;> simp [h1, h2, h3, h4, h5, h6, h7, h8, h9, e]
       · simp [Elixir.Tether.Resume.«came/2», ne_atom, hn, Term.getMapKeys_map, h1, h3, h4, h6, h7, h9, c, hz']
         rw [upd _ h1]; simp only [bind, Except.bind]
@@ -224,7 +242,7 @@ theorem t_bytes_in_window (r bytes : Term)
   obtain ⟨hs, hb⟩ := andAlso_true requires
   obtain ⟨n, hn⟩ := size_of _ hb
   obtain ⟨es, g, rd, d, w, e, z, rfl, T⟩ := side_shape _ hs
-  rcases came_eq T bytes n hn with ⟨why, hw, h⟩ | ⟨es', r', fits, T', h⟩
+  rcases came_eq T bytes n (bin_of _ hb) hn with ⟨why, hw, h⟩ | ⟨es', r', fits, T', h⟩
   · rcases hw with rfl | rfl <;>
       simp [«bytes_in_window:ensures/2», hn, h, «came_ok?/3», Term.true]
   · have small : g + n - r' ≤ w := by

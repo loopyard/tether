@@ -20,7 +20,7 @@ defmodule Tether.ResumeLawsTest do
   # is room for exactly the bytes up to what the other side lets it send,
   # and never less than none.
   #
-  # Left out: the bytes themselves, which queues hold. That none is lost
+  # Left out: which bytes they are. That none is lost
   # and none comes twice across legs is the model's (formal/tla/Resume.tla),
   # checked over every order of a few bytes and replayed through this code,
   # and test/resume_test.exs's over many; and what
@@ -31,13 +31,14 @@ defmodule Tether.ResumeLawsTest do
         told: told,
         window: window,
         unread_bytes: unread_bytes,
-        unread: _,
+        unread: unread,
         their_end: their_end,
         their_reset: _,
         reset: reset
       })
       when is_integer(got) and is_integer(read) and is_integer(told) and is_integer(window) and
-             is_integer(unread_bytes) and is_boolean(their_end) and 0 <= told and told <= read and
+             is_integer(unread_bytes) and is_boolean(their_end) and is_binary(unread) and
+             0 <= told and told <= read and
              read <= got and unread_bytes === got - read and window >= 1 and
              (reset === nil or read === got),
       do: true

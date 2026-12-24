@@ -291,6 +291,17 @@ defmodule Tether.Conformance.Mutants do
     end
   end
 
+  defmodule ResumeEchoes do
+    @moduledoc "Answers an end it has answered on this leg: the other side takes the second for a lie."
+    use ResumeCopy, but: [:came]
+
+    def came(r, :end) do
+      with {:ok, r} <- Tether.Resume.came(r, :end), do: {:ok, %{r | owes: [:end]}}
+    end
+
+    def came(r, said), do: Tether.Resume.came(r, said)
+  end
+
   defmodule ResumeOverEarly do
     @moduledoc "Is over once both have ended, before the other side is known to have it all."
     use ResumeCopy, but: [:came]

@@ -30,7 +30,9 @@ TraceNext ==
        \/ Do(Offer(s),     [a |-> "Offer", side |-> s])
        \/ Do(Finish(s),    [a |-> "Finish", side |-> s])
        \/ Rarely(Abort(s), [a |-> "Abort", side |-> s])
-       \/ Do(Take(s),      [a |-> "Take", side |-> s])
+       \* Mostly as a leg opens: what is read then is not in the hello.
+       \/ /\ leg = "asked" \/ RandomElement(1..4) = 1
+          /\ Do(Take(s),   [a |-> "Take", side |-> s])
        \/ Do(Say(s),       [a |-> "Say", side |-> s])
        \/ Do(Came(s),      [a |-> "Came", side |-> s])
 
