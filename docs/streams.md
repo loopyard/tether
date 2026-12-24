@@ -157,15 +157,38 @@ trusted to be whole: it is reset (`:timeout`), and `send/3` returns
 `{:error, :timeout}`. Only one `send/3` may wait on a stream at a time,
 and one `recv/2`; another is `{:error, :busy}`.
 
-### 4. Fairness: messages first, streams by turns, 64 KB at a time
+### 4. Fairness: messages first, streams by turns
 
 One TCP connection carries everything, so the writer decides what goes
 next. A call, a cast, a reply, an acknowledgement or a ping is written as
-soon as the writer takes it. Between two of them goes one 64 KB slice of
-whatever is bulk: a message in parts, or a frame of a stream, the
-streams taking turns. So a call waits behind at most one slice of each
-kind, however many megabytes a stream has queued, and no stream waits
-for another to finish.
+soon as the writer takes it. Between two of them goes one piece, 64 KB
+at most, of whatever is bulk: a message in parts, or a frame of a
+stream, the streams taking turns. So no stream waits for another to
+finish.
+
+A piece that has been written can't be overtaken: it waits in the
+socket's buffer and the network's, and those hold megabytes. On a slow
+link that is seconds, and a call written after them waits them out. So
+the writer keeps bulk back, and lets out only so much at a time:
+
+> **A message waits behind at most 20 KB of bulk, or 1.25 times what the
+> link moves in its quickest round trip and 100 ms more, whichever is
+> greater.** (Half the round trip more, where that is over 100 ms.)
+
+At 100 kB/s that is about 40 KB, 0.4 seconds, most of it the time 20 KB
+takes. At 1 MB/s with a round trip of 200 ms it is 375 KB, which is what
+it takes to keep such a link full.
+
+How fast the link moves is measured as it goes. The writer has a ping
+sent after some of the bulk, and since frames keep their order, its pong
+says that all of the bulk before it has arrived, and in how long. The
+limit follows the best speed of the last 2 to 4 seconds, so a link that
+slows is believed within seconds and one late pong changes nothing. A
+connection starts at the floor and at most doubles with each answer, as
+TCP does. Any peer answers pings, so the other side needs no new build.
+
+If the other side stops answering while bulk waits, the connection ends
+after `send_timeout`, as it does when a write is not taken.
 
 Streams take no more than half of `max_send_queue_bytes:` of the send
 queue (4 MB by default): past that a `send/3` waits for the writer, as
@@ -312,8 +335,22 @@ The time a small call takes, while the 256 MB cross:
 | Beside one stream | 1.22 ms (p99 1.73) | 0.52 ms (p99 0.72) |
 | Beside the same bytes as casts | 1.39 ms (p99 2.41) | 0.81 ms (p99 1.74) |
 
-A call waits behind at most a frame of each busy stream, 64 KB, where
-beside casts it waits behind whole 512 KB messages.
+On a link with a speed, what counts is what is already on its way. A
+proxy that passes bytes on at a set rate, with a round trip and a 1 MB
+queue of its own, one stream filling it, and a small call every 100 ms;
+before is the same build without the bound above:
+
+| The link | Stream, before | after | Call, before (median, worst) | after |
+|---|---|---|---|---|
+| 100 kB/s, 40 ms | 99 kB/s | 100 kB/s | 6,529 ms, 6,529 ms | 438 ms, 556 ms |
+| 500 kB/s, 40 ms | 484 kB/s | 499 kB/s | 1,904 ms, 2,171 ms | 162 ms, 295 ms |
+| 1 MB/s, 200 ms | 1,021 kB/s | 992 kB/s | 848 ms, 1,083 ms | 292 ms, 348 ms |
+| 5 MB/s, 20 ms | 5,030 kB/s | 5,000 kB/s | 109 ms, 206 ms | 109 ms, 147 ms |
+| 10 MB/s, 100 ms | 6,697 kB/s | 6,807 kB/s | 122 ms, 205 ms | 106 ms, 153 ms |
+| 50 MB/s, 2 ms | 47,645 kB/s | 50,450 kB/s | 13 ms, 34 ms | 13 ms, 21 ms |
+
+`test/bulk_test.exs` measures it on every run, at 100 kB/s over TCP and
+TLS.
 
 Memory stays flat: `test/stream_large_test.exs` sends 256 MB each way,
 made as it goes and read as it comes, and the node's binaries grow by

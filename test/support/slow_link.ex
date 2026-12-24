@@ -45,7 +45,9 @@ defmodule Tether.Test.SlowLink do
   @impl true
   def handle_call(:port, _from, state), do: {:reply, elem(:inet.port(state.listen), 1), state}
 
-  defp small, do: [buffer: @piece, recbuf: @window]
+  # It passes a piece on as soon as it is due: held for an acknowledgement
+  # of the piece before (Nagle), the link would be slower than its rate.
+  defp small, do: [buffer: @piece, recbuf: @window, nodelay: true]
 
   defp accept(listen, to, rate, owner) do
     case :gen_tcp.accept(listen) do

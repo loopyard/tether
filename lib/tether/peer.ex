@@ -394,6 +394,14 @@ defmodule Tether.Peer do
 
   defp effect({:send_stream, _id, _data, _size}, state), do: state
 
+  # A ping the writer asked for is answered.
+  defp effect(:landed, %{writer: writer} = state) when writer != nil do
+    Writer.landed(writer)
+    state
+  end
+
+  defp effect(:landed, state), do: state
+
   # Said to itself, so the connection ends after what is being handled.
   defp effect(:outbox_over, state) do
     send(self(), {:tether_outbox_over, state.transport})
@@ -588,8 +596,9 @@ defmodule Tether.Peer do
   # one frame to say (:replaced).
   defp effect(:open_writer, state) do
     stream? = state.frames != nil
-    spec = Writer.child_spec({state.transport, self(), stream?, state.opts.hibernate_after})
-    start_child(state, :writer, spec)
+    %{send_timeout: send_timeout, hibernate_after: hibernate_after} = state.opts
+    args = {state.transport, self(), stream?, send_timeout, hibernate_after}
+    start_child(state, :writer, Writer.child_spec(args))
   end
 
   # The client has said :here: the listener is asked for this
@@ -1201,6 +1210,11 @@ defmodule Tether.Peer do
     do: done(step(state, {:written, bytes, now()}))
 
   defp info({:written, _writer, _bytes}, state), do: {:noreply, state}
+
+  # The writer asks for a ping after the bulk it has written.
+  defp info({:mark, writer}, %{writer: writer} = state), do: done(step(state, :mark))
+  defp info({:mark, _writer}, state), do: {:noreply, state}
+
   defp info({:flushed, _writer, _ref}, state), do: {:noreply, state}
 
   # Bytes already here, looked at for the next frame ({:read_next, _}).

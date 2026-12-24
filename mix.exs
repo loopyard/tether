@@ -66,6 +66,7 @@ defmodule Tether.MixProject do
           "Tether.Listener.Registrar",
           "Tether.Listener.Registry",
           "Tether.Outbox",
+          "Tether.Pace",
           "Tether.Peer",
           "Tether.Peer.Core",
           "Tether.Running",

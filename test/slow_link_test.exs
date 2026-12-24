@@ -201,16 +201,29 @@ defmodule Tether.SlowLinkTest do
   end
 
   # What a slow reader reads until the frame it waits for is whole: the
-  # pace of a network, not a test waiting on something.
-  defp slowly(s, acc) do
+  # pace of a network, not a test waiting on something. It answers each
+  # ping once it has read it, or no more of the message would come.
+  defp slowly(s, acc, answered \\ 0) do
     if whole?(acc) do
       acc
     else
       {:ok, data} = :gen_tcp.recv(s, 0, 30_000)
       Process.sleep(50)
-      slowly(s, acc <> data)
+      acc = acc <> data
+      pings = pings(acc, 0)
+      pong = :erlang.term_to_binary(Tether.Test.Wire.beat(:pong))
+
+      for _ <- 1..(pings - answered)//1,
+          do: :ok = :gen_tcp.send(s, [<<byte_size(pong)::32>>, pong])
+
+      slowly(s, acc, pings)
     end
   end
+
+  defp pings(<<n::32, frame::binary-size(n), rest::binary>>, k),
+    do: pings(rest, if(match?({:ping, _, _}, Tether.Test.Wire.term(frame)), do: k + 1, else: k))
+
+  defp pings(_, k), do: k
 
   # Every frame here whole, the cast among them, and every part of it.
   defp whole?(bytes), do: whole?(bytes, nil)

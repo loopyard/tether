@@ -725,6 +725,13 @@ counts as hearing from the other side; nothing heard for `dead_after_ms`
 (45 s), checked at each heartbeat, closes the connection. A peer in
 another language that answers every ping stays up.
 
+A side may send pings between heartbeats too, and every one is
+answered, in the order they came and without waiting for a heartbeat. Tether sends one
+after some of the bytes of a stream or of a message in parts, and sends
+more of them only once its pong says those have been read: a peer that
+answers none is sent no more than the first 20 KB or so, and the
+connection ends after `send_timeout`.
+
 ### `:replaced` sends a client away, under proof
 
 When a newer connection says `:here` under the same id, the server

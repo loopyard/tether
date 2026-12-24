@@ -23,7 +23,7 @@ defmodule Tether.WriterTest do
 
   setup do
     t = %Transport{mod: Recorder, kind: :recorder, socket: self()}
-    {:ok, writer} = Writer.start_link({t, self(), true, 60_000})
+    {:ok, writer} = Writer.start_link({t, self(), true, 60_000, 60_000})
     on_exit(fn -> if Process.alive?(writer), do: GenServer.stop(writer) end)
     %{writer: writer}
   end
@@ -196,5 +196,119 @@ defmodule Tether.WriterTest do
     # Every part, in the order the messages were said.
     parts = for {:part, part} <- frames, do: part
     assert IO.iodata_to_binary(parts) == :binary.copy(body, most + 1)
+  end
+
+  describe "bulk runs only so far ahead of what has arrived (#102)" do
+    # What a link that nothing has been heard over yet lets out.
+    @floor 16_384
+
+    # No more is written until something is handed over or landed.
+    defp quiet(w) do
+      :sys.get_state(w)
+      :sys.get_state(w)
+      {:messages, messages} = Process.info(self(), :messages)
+      messages
+    end
+
+    defp marks(messages, w), do: Enum.count(messages, &(&1 == {:mark, w}))
+
+    test "a stream's bytes wait here until a ping after them is answered, and a message goes past them",
+         %{writer: w} do
+      bytes = :crypto.strong_rand_bytes(60_000)
+      head = Tether.Peer.Core.bytes_head(1, 60_000)
+      Writer.stream(w, 1, [head, bytes], byte_size(head) + 60_000)
+      messages = quiet(w)
+      sent = for {:bytes, 1, piece} <- frames(wrote(messages)), do: piece
+      ahead = IO.iodata_length(sent)
+      assert ahead >= @floor and ahead <= @floor + div(@floor, 4)
+      assert marks(messages, w) > 0
+
+      # A call is written now, ahead of the rest of the stream.
+      Writer.write(w, :erlang.term_to_binary({:cancel, 1}))
+      assert {:cancel, 1} = List.last(frames(wrote(quiet(w))))
+
+      # Each answer lets more out, to the last byte, in order.
+      messages = land(w, 0)
+      got = for {:bytes, 1, piece} <- frames(wrote(messages)), do: piece
+      assert IO.iodata_to_binary(got) == bytes
+      size = byte_size(:erlang.term_to_binary({:cancel, 1}))
+      assert written(messages, w) == byte_size(head) + 60_000 + size
+    end
+
+    # Every ping asked for, answered, until no more are.
+    defp land(w, done) do
+      messages = quiet(w)
+
+      case marks(messages, w) do
+        ^done ->
+          messages
+
+        asked ->
+          for _ <- 1..(asked - done), do: Writer.landed(w)
+          land(w, asked)
+      end
+    end
+
+    test "so do the parts of a message", %{writer: w} do
+      body = :crypto.strong_rand_bytes(300_000)
+      Writer.parts(w, :erlang.term_to_binary({:cast, 1, 300_000}), body)
+      [_ | parts] = frames(wrote(quiet(w)))
+      assert Enum.sum(for {:part, p} <- parts, do: byte_size(p)) <= @floor + div(@floor, 4)
+
+      [_ | parts] = frames(wrote(land(w, 0)))
+      assert IO.iodata_to_binary(for {:part, p} <- parts, do: p) == body
+    end
+
+    test "answers taken among small frames count as well", %{writer: w} do
+      body = :crypto.strong_rand_bytes(60_000)
+      Writer.parts(w, :erlang.term_to_binary({:cast, 1, 60_000}), body)
+      asked = marks(quiet(w), w)
+
+      :ok = :sys.suspend(w)
+      Writer.write(w, :erlang.term_to_binary({:cancel, 1}))
+      for _ <- 1..asked, do: Writer.landed(w)
+      Writer.write(w, :erlang.term_to_binary({:cancel, 2}))
+      :ok = :sys.resume(w)
+
+      frames = frames(wrote(land(w, asked)))
+      assert {:cancel, 1} in frames and {:cancel, 2} in frames
+      assert IO.iodata_to_binary(for {:part, p} <- frames, do: p) == body
+    end
+
+    # The ping asked for would wait behind what is held, and what is held
+    # waits for the parts: they go whatever has been answered.
+    test "a message others are held for is not kept waiting", %{writer: w} do
+      most = Tether.Peer.Core.most_in_parts()
+
+      for n <- 1..(most + 1),
+          do:
+            Writer.parts(w, :erlang.term_to_binary({:cast, n, 66_000}), :binary.copy("x", 66_000))
+
+      Writer.write(w, :erlang.term_to_binary({:ping, 0, 0}))
+      assert {:ping, 0, 0} in frames(wrote(quiet_until(w, {:ping, 0, 0})))
+    end
+
+    defp quiet_until(w, frame, tries \\ 1_000) do
+      messages = quiet(w)
+
+      if frame in frames(wrote(messages)) or tries == 0,
+        do: messages,
+        else: quiet_until(w, frame, tries - 1)
+    end
+
+    test "bulk that has not arrived within send_timeout ends the connection, as a write would" do
+      t = %Transport{mod: Recorder, kind: :recorder, socket: self()}
+      {:ok, w} = Writer.start_link({t, self(), true, 100, 60_000})
+      Writer.parts(w, :erlang.term_to_binary({:cast, 1, 100_000}), :binary.copy("x", 100_000))
+      assert_receive {:tether_send_failed, ^t, :timeout}, 5_000
+    end
+
+    test "bulk all of which is written is not", %{writer: _} do
+      t = %Transport{mod: Recorder, kind: :recorder, socket: self()}
+      {:ok, w} = Writer.start_link({t, self(), true, 50, 60_000})
+      Writer.parts(w, :erlang.term_to_binary({:cast, 1, 100}), :binary.copy("x", 100))
+      refute_receive {:tether_send_failed, ^t, :timeout}, 200
+      GenServer.stop(w)
+    end
   end
 end

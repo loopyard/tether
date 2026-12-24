@@ -166,7 +166,7 @@ defmodule Tether do
       answered, the time queued behind other frames each way included;
       nil until one has. `answered_ms`: since a ping was last answered
       (nil until one has): the last round trip that finished, where
-      `quiet_ms` counts any frame. `unanswered_pings`: pings sent on this
+      `quiet_ms` counts any frame. `unanswered_pings`: heartbeats sent on this
       connection and not yet answered. A ping goes every `heartbeat_ms:`;
       one or two unanswered is a busy or slow link, more is a far end
       that has stopped answering.
