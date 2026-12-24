@@ -176,39 +176,4 @@ defmodule Tether.TransportTest do
       end
     end
   end
-
-  test "closing doesn't wait for what a peer that stopped reading was sent, once let go" do
-    secret = String.duplicate("k", 32)
-    at = [ip: "127.0.0.1", secret: secret]
-    dial = [secret: secret, socket: [sndbuf: 8_192, high_watermark: 50_000_000]]
-
-    for {kind, accept} <- [
-          tcp: &Transport.accept(&1, 5_000),
-          tls: fn l ->
-            with {:ok, t} <- Transport.accept(l, 5_000), do: Transport.handshake(t, [], 5_000)
-          end
-        ] do
-      {:ok, l} = Transport.listen(kind, 0, at)
-      {:ok, port} = Transport.port(l)
-      test = self()
-
-      far =
-        spawn_link(fn ->
-          {:ok, _t} = accept.(l)
-          send(test, :accepted)
-          Process.sleep(:infinity)
-        end)
-
-      {:ok, t} = Transport.connect(kind, "127.0.0.1", port, dial, 5_000)
-      assert_receive :accepted, 5_000
-      :ok = Transport.handshaking(t, 10_000_000)
-      :ok = Transport.send(t, :binary.copy("x", 5_000_000))
-      :ok = Transport.abandon(t)
-      {us, _} = :timer.tc(fn -> Transport.close(t) end)
-      assert us < 3_000_000, "#{kind}: closing took #{div(us, 1_000)} ms"
-      Process.unlink(far)
-      Process.exit(far, :kill)
-      Transport.unlisten(l)
-    end
-  end
 end

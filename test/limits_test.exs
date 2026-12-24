@@ -632,11 +632,12 @@ defmodule Tether.LimitsTest do
       # (the kernel's buffers on both ends) is the machine's to say, and
       # it takes it as it gets to it: the writer is held once it has got
       # some of the frame out, so what is counted stays put from here.
+      # It gets there once its first ping has gone send_timeout unanswered.
       assert :ok = Tether.cast(c, blob)
       # A peer's writer is its own process, which no public function
       # names: read from its state, to hold it still.
       writer = :sys.get_state(c).writer
-      assert eventually(fn -> Peers.info(c).send_queue < frame end)
+      assert eventually(fn -> Peers.info(c).send_queue < frame - 50_000 end, 10_000)
       :erlang.suspend_process(writer)
       held = Peers.info(c).send_queue
       assert held > 0 and held < frame
@@ -667,16 +668,15 @@ defmodule Tether.LimitsTest do
     end
   end
 
-  test "a peer that stops answering ends the connection within send_timeout, whatever its socket still holds" do
-    # The socket takes all it is given (high_watermark), as one on a slow
-    # link does, so no write waits: it is the bulk not answered for that
-    # ends the connection, and closing doesn't wait for what is left.
+  test "a peer that stops answering ends the connection within twice send_timeout" do
+    # Bulk waits send_timeout for an answer, and then goes without one:
+    # the socket, which nothing is read from, is what ends the connection.
     c =
       connect(deaf_server(),
         protocol: "limits-frame",
         handler: nil,
         hello: %{id: "c"},
-        socket: [sndbuf: 8_192, high_watermark: 50_000_000],
+        socket: [sndbuf: 8_192],
         send_timeout: 1_000,
         heartbeat_ms: 60_000,
         dead_after_ms: 120_000
@@ -690,7 +690,7 @@ defmodule Tether.LimitsTest do
     assert :ok = Tether.cast(c, blob(500_000))
 
     {ms, _} = timed(fn -> assert_receive {:tether, ^ref, :down}, 20_000 end)
-    assert ms < 4_000
+    assert ms < 6_000
   end
 
   # A server by hand that finishes the handshake and then reads nothing.

@@ -162,7 +162,7 @@ and one `recv/2`; another is `{:error, :busy}`.
 One TCP connection carries everything, so the writer decides what goes
 next. A call, a cast, a reply, an acknowledgement or a ping is written as
 soon as the writer takes it. Between two of them goes one piece, 64 KB
-at most, of whatever is bulk: a message in parts, or a frame of a
+at most and 2 KB on a slow link, of whatever is bulk: a message in parts, or a frame of a
 stream, the streams taking turns. So no stream waits for another to
 finish.
 
@@ -171,25 +171,48 @@ socket's buffer and the network's, and those hold megabytes. On a slow
 link that is seconds, and a call written after them waits them out. So
 the writer keeps bulk back, and lets out only so much at a time:
 
-> **A message waits behind at most 20 KB of bulk, or 1.25 times what the
-> link moves in its quickest round trip and 100 ms more, whichever is
-> greater.** (Half the round trip more, where that is over 100 ms.)
+> **A message waits behind at most 20 KB of bulk, or what the link moves
+> in its round trip and 100 ms more, whichever is greater.** (In two
+> round trips, where one is over 100 ms.)
 
-At 100 kB/s that is about 40 KB, 0.4 seconds, most of it the time 20 KB
-takes. At 1 MB/s with a round trip of 200 ms it is 375 KB, which is what
-it takes to keep such a link full.
+At 100 kB/s that is 20 KB, 0.2 seconds. At 1 MB/s with a round trip of
+200 ms it is 400 KB, which is what it takes to keep such a link full.
 
-How fast the link moves is measured as it goes. The writer has a ping
-sent after some of the bulk, and since frames keep their order, its pong
-says that all of the bulk before it has arrived, and in how long. The
-limit follows the best speed of the last 2 to 4 seconds, so a link that
-slows is believed within seconds and one late pong changes nothing. A
-connection starts at the floor and at most doubles with each answer, as
-TCP does. Any peer answers pings, so the other side needs no new build.
+How fast the link moves, and how long it is, are measured as it goes. The
+writer has a ping sent after some of the bulk, and since frames keep
+their order, its pong says that all of the bulk before it has arrived.
+The best speed of the last 2 to 4 seconds counts, so a link that slows is
+believed within seconds. A connection starts at 16 KB and at most doubles
+with each answer, as TCP does. Any peer answers pings, so the other side
+needs no new build.
 
-If the other side stops answering while bulk waits, the connection ends
-after `send_timeout`, as it does when a write is not taken, and what the
-socket still held is let go.
+A pong that had bulk ahead of it says nothing of the round trip, since on
+a full link that is only the time the bulk took. So every ten seconds or
+more (forty round trips, on a long link) the writer lets all of the bulk
+land and sends a ping on its own. It does so before the first bulk of a
+connection too, which costs that one round trip, and a few times in the
+first seconds. A shorter round trip is believed at once, and a longer one
+after sixteen such pings running. A route that becomes longer is slow for
+about half a minute, until it is.
+
+Where the bound is not exact:
+
+- Pongs that are late for a reason of their own make the link look
+  longer until one is on time. With four in five late by up to 300 ms,
+  as much as 1.6 times the bound is ahead of a message, and 2.5 times in
+  the first seconds of a connection. The stream goes on, at between 0.3
+  and 0.6 of the speed of the link.
+- With bulk going both ways, each side's pongs wait behind the other's
+  bulk. Each takes that off, and the bound holds. If the other side runs
+  a build from before this, it holds none of its bulk back, and the pongs
+  can be seconds behind it.
+- A link that slows still holds what was right for it before.
+
+Pacing never ends a connection. With no pong for `send_timeout`, bulk
+goes without waiting for one until the next comes: on a slow link that is
+moving, a pong can take that long. If the other side has stopped, the
+socket fills, and a write it does not take in `send_timeout` ends the
+connection as any other does.
 
 Streams take no more than half of `max_send_queue_bytes:` of the send
 queue (4 MB by default): past that a `send/3` waits for the writer, as
@@ -343,12 +366,15 @@ before is the same build without the bound above:
 
 | The link | Stream, before | after | Call, before (median, worst) | after |
 |---|---|---|---|---|
-| 100 kB/s, 40 ms | 99 kB/s | 100 kB/s | 6,529 ms, 6,529 ms | 438 ms, 556 ms |
-| 500 kB/s, 40 ms | 484 kB/s | 499 kB/s | 1,904 ms, 2,171 ms | 162 ms, 295 ms |
-| 1 MB/s, 200 ms | 1,021 kB/s | 992 kB/s | 848 ms, 1,083 ms | 292 ms, 348 ms |
-| 5 MB/s, 20 ms | 5,030 kB/s | 5,000 kB/s | 109 ms, 206 ms | 109 ms, 147 ms |
-| 10 MB/s, 100 ms | 6,697 kB/s | 6,807 kB/s | 122 ms, 205 ms | 106 ms, 153 ms |
-| 50 MB/s, 2 ms | 47,645 kB/s | 50,450 kB/s | 13 ms, 34 ms | 13 ms, 21 ms |
+| 100 kB/s, 40 ms | 98 kB/s | 94 kB/s | 6,648 ms, 6,648 ms | 127 ms, 193 ms |
+| 500 kB/s, 40 ms | 500 kB/s | 471 kB/s | 2,001 ms, 2,001 ms | 100 ms, 168 ms |
+| 1 MB/s, 200 ms | 829 kB/s | 784 kB/s | 1,135 ms, 1,891 ms | 292 ms, 440 ms |
+| 5 MB/s, 20 ms | 5,005 kB/s | 4,857 kB/s | 121 ms, 123 ms | 69 ms, 112 ms |
+| 10 MB/s, 100 ms | 5,175 kB/s | 5,980 kB/s | 113 ms, 116 ms | 110 ms, 158 ms |
+| 50 MB/s, 2 ms | 46,943 kB/s | 50,507 kB/s | 13 ms, 31 ms | 13 ms, 16 ms |
+
+These are seconds 4 to 12 of a connection, while its round trip is still
+being checked: the slower links lose a few per cent to that.
 
 `test/bulk_test.exs` measures it on every run, at 100 kB/s over TCP and
 TLS.

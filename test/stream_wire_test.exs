@@ -66,8 +66,16 @@ defmodule Tether.StreamWireTest do
   # {:error, :closed} if the server closes first.
   defp until(s, match, timeout \\ 5_000) do
     case Wire.recv_term(s, timeout) do
-      {:ok, frame} -> if match.(frame), do: {:ok, frame}, else: until(s, match, timeout)
-      error -> error
+      # Every ping is answered, or a stream's bytes would wait for it.
+      {:ok, {:ping, _, _}} ->
+        _ = Wire.send_term(s, Wire.beat(:pong))
+        until(s, match, timeout)
+
+      {:ok, frame} ->
+        if match.(frame), do: {:ok, frame}, else: until(s, match, timeout)
+
+      error ->
+        error
     end
   end
 

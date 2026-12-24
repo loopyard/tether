@@ -1202,30 +1202,33 @@ defmodule Tether.PeerCoreTest do
 
     test "the writer's mark is a ping, and its pong is told to the writer, in turn with heartbeats" do
       core = up(:client)
-      {core, [{:send, {:ping, 0, 0}, _}]} = Core.handle(core, :mark)
+      {core, [:marked, {:send, {:ping, 0, 0}, _}]} = Core.handle(core, :mark)
       {core, _} = Core.handle(core, {:heartbeat, 100})
-      {core, [{:send, {:ping, 0, 0}, _}]} = Core.handle(core, :mark)
+      {core, [:marked, {:send, {:ping, 0, 0}, _}]} = Core.handle(core, :mark)
       # Only the heartbeat's is counted as one.
       assert %{unanswered_pings: 1, rtt_ms: nil} = Core.info(core, 100)
 
       {core, effects} = Core.handle(core, data({:pong, 0, 0}, 110))
-      assert :landed in effects
+      assert landed(effects) != []
       assert %{unanswered_pings: 1, rtt_ms: nil} = Core.info(core, 110)
 
       {core, effects} = Core.handle(core, data({:pong, 0, 0}, 150))
-      refute :landed in effects
+      assert landed(effects) == []
       assert %{unanswered_pings: 0, rtt_ms: 50} = Core.info(core, 150)
 
       {core, effects} = Core.handle(core, data({:pong, 0, 0}, 160))
-      assert :landed in effects
+      assert landed(effects) != []
       {_core, effects} = Core.handle(core, data({:pong, 0, 0}, 170))
-      refute :landed in effects
+      assert landed(effects) == []
     end
+
+    # How many bytes came since each mark answered.
+    defp landed(effects), do: for({:landed, heard} <- effects, do: heard)
 
     test "a mark says the casts sent before it, and one for a connection that ended is nothing" do
       core = up(:client)
       {core, _} = Core.handle(core, {:request, :a, {:cast, Codec.encode(:one), 5_000}, 0})
-      assert {core, [{:send, {:ping, 1, 0}, _}]} = Core.handle(core, :mark)
+      assert {core, [:marked, {:send, {:ping, 1, 0}, _}]} = Core.handle(core, :mark)
       {core, _} = Core.handle(core, {:link_down, :closed})
       assert {_, []} = Core.handle(core, :mark)
     end

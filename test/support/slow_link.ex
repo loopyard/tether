@@ -10,6 +10,7 @@ defmodule Tether.Test.SlowLink do
   has come, a little at a time, and passes it on at the rate, so a big
   frame crosses as it would a slow uplink. It reads no faster than it
   sends, so a sender's writes wait on it as they would on the network.
+  `rate/2` makes it slower or faster from then on.
   """
   use GenServer
 
@@ -19,6 +20,8 @@ defmodule Tether.Test.SlowLink do
     do: %{id: Keyword.get(opts, :id, __MODULE__), start: {__MODULE__, :start_link, [opts]}}
 
   def port(link), do: GenServer.call(link, :port)
+
+  def rate(link, rate), do: GenServer.call(link, {:rate, rate})
 
   # Read a little at a time, so what waits is in the sender's buffers and
   # the kernel's, not here.
@@ -37,13 +40,17 @@ defmodule Tether.Test.SlowLink do
 
     me = self()
     to = Keyword.fetch!(opts, :to)
-    rate = Keyword.fetch!(opts, :rate)
+    rate = :atomics.new(1, [])
+    :atomics.put(rate, 1, Keyword.fetch!(opts, :rate))
     spawn_link(fn -> accept(listen, to, rate, me) end)
-    {:ok, %{listen: listen}}
+    {:ok, %{listen: listen, rate: rate}}
   end
 
   @impl true
   def handle_call(:port, _from, state), do: {:reply, elem(:inet.port(state.listen), 1), state}
+
+  def handle_call({:rate, rate}, _from, state),
+    do: {:reply, :atomics.put(state.rate, 1, rate), state}
 
   # It passes a piece on as soon as it is due: held for an acknowledgement
   # of the piece before (Nagle), the link would be slower than its rate.
@@ -86,7 +93,8 @@ defmodule Tether.Test.SlowLink do
 
   defp pieces(_to, <<>>, _rate), do: :ok
 
-  defp pieces(to, data, rate) do
+  defp pieces(to, data, at) do
+    rate = :atomics.get(at, 1)
     n = min(byte_size(data), @piece)
     <<piece::binary-size(^n), rest::binary>> = data
 
@@ -94,7 +102,7 @@ defmodule Tether.Test.SlowLink do
       :ok ->
         # The network's pace, not a test waiting on something.
         Process.sleep(div(n * 1_000, rate))
-        pieces(to, rest, rate)
+        pieces(to, rest, at)
 
       error ->
         error

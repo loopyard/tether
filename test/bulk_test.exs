@@ -48,7 +48,7 @@ defmodule Tether.BulkTest do
   # over the bound, so that a busy machine is not a failure.
   @most_ms 3_000
 
-  defp slow_pair(transport) do
+  defp slow_pair(transport, rate \\ @rate, opts \\ []) do
     sunk = :counters.new(1, [])
     test = self()
 
@@ -69,12 +69,13 @@ defmodule Tether.BulkTest do
           ]
       )
 
-    slow = start_supervised!({SlowLink, to: Tether.address(listener), rate: @rate})
+    slow = start_supervised!({SlowLink, to: Tether.address(listener), rate: rate})
 
     {:ok, client} =
       Tether.connect(
         Keyword.delete(link, :ip) ++
-          [host: "127.0.0.1", port: SlowLink.port(slow), protocol: "bulk", handler: Handler]
+          [host: "127.0.0.1", port: SlowLink.port(slow), protocol: "bulk", handler: Handler] ++
+          opts
       )
 
     wait_up(client, 30_000)
@@ -83,7 +84,7 @@ defmodule Tether.BulkTest do
       for pid <- [client, listener], Process.alive?(pid), do: Tether.stop(pid)
     end)
 
-    {client, sunk}
+    {client, sunk, slow}
   end
 
   # Milliseconds a call takes, and a cast, one after another.
@@ -107,7 +108,7 @@ defmodule Tether.BulkTest do
   for transport <- [:tcp, :tls] do
     @tag timeout: 180_000
     test "a call and a cast get ahead of a stream on a slow link, over #{transport}" do
-      {client, sunk} = slow_pair(unquote(transport))
+      {client, sunk, _link} = slow_pair(unquote(transport))
       {:ok, stream} = Stream.open(client, :sink, 30_000)
 
       sending =
@@ -125,5 +126,32 @@ defmodule Tether.BulkTest do
       :ok = Stream.reset(stream)
       assert {:error, :closed} = Task.await(sending)
     end
+  end
+
+  # What was ahead when it slowed was right for the link it was: at the
+  # new rate even an eighth of it, what is written between two pings,
+  # takes longer than send_timeout to arrive. The sockets hold all of it.
+  @tag timeout: 120_000
+  test "a link that becomes a hundred times slower in the middle of a stream stays up, and goes on" do
+    {client, sunk, link} =
+      slow_pair(:tcp, 5_000_000,
+        send_timeout: 700,
+        socket: [sndbuf: 4_000_000, high_watermark: 8_000_000]
+      )
+
+    ref = Tether.watch(client)
+    assert_receive {:tether, ^ref, :up}
+    {:ok, stream} = Stream.open(client, :sink, 30_000)
+    sending = Task.async(fn -> Stream.send(stream, :binary.copy("x", 200_000_000), :infinity) end)
+
+    assert eventually(fn -> :counters.get(sunk, 1) > 10_000_000 end, 60_000)
+    SlowLink.rate(link, 40_000)
+    {before, at} = {:counters.get(sunk, 1), Handler.now()}
+    assert eventually(fn -> :counters.get(sunk, 1) > before + 600_000 end, 60_000)
+    assert Handler.now() - at > 4 * 700
+    refute_received {:tether, ^ref, :down}
+
+    :ok = Stream.reset(stream)
+    assert {:error, :closed} = Task.await(sending)
   end
 end

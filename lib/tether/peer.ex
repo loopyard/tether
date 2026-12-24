@@ -394,13 +394,21 @@ defmodule Tether.Peer do
 
   defp effect({:send_stream, _id, _data, _size}, state), do: state
 
-  # A ping the writer asked for is answered.
-  defp effect(:landed, %{writer: writer} = state) when writer != nil do
-    Writer.landed(writer)
+  # The next frame is the ping the writer asked for; and one it asked for
+  # is answered.
+  defp effect(:marked, %{writer: writer} = state) when writer != nil do
+    Writer.marked(writer)
     state
   end
 
-  defp effect(:landed, state), do: state
+  defp effect(:marked, state), do: state
+
+  defp effect({:landed, heard}, %{writer: writer} = state) when writer != nil do
+    Writer.landed(writer, heard)
+    state
+  end
+
+  defp effect({:landed, _heard}, state), do: state
 
   # Said to itself, so the connection ends after what is being handled.
   defp effect(:outbox_over, state) do

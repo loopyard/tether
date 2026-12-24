@@ -200,10 +200,78 @@ defmodule Tether.SlowLinkTest do
     :gen_tcp.close(listen)
   end
 
+  # The other end's pongs may be a long time coming on a link that is
+  # moving: behind bulk of its own that it doesn't hold back, on a slow
+  # link, they are megabytes behind. Here none comes at all until the
+  # whole message has been read, several times send_timeout after the
+  # first ping was asked for.
+  test "an answer later than send_timeout does not end a connection whose bytes are being taken" do
+    {:ok, listen} =
+      :gen_tcp.listen(0, [:binary, packet: 4, active: false, ip: {127, 0, 0, 1}, recbuf: 131_072])
+
+    {:ok, port} = :inet.port(listen)
+    test = self()
+
+    reader =
+      spawn_link(fn ->
+        {:ok, s} = :gen_tcp.accept(listen)
+        :ok = Wire.welcome(s, %{}, Wire.max_frame(10_000_000))
+        :ok = Wire.send_term(s, Wire.ready())
+        :ok = :inet.setopts(s, packet: :raw, buffer: 65_536)
+        send(test, {:read, slowly(s, <<>>, :none)})
+
+        receive do
+          :close -> :gen_tcp.close(s)
+        end
+      end)
+
+    {:ok, client} =
+      Tether.connect(
+        protocol: "demo",
+        transport: :tcp,
+        anyone: true,
+        host: "127.0.0.1",
+        port: port,
+        heartbeat_ms: 60_000,
+        dead_after_ms: 120_000,
+        send_timeout: 1_500,
+        max_frame_bytes: 10_000_000,
+        socket: [sndbuf: 65_536]
+      )
+
+    up(client)
+    ref = Tether.watch(client)
+    assert_receive {:tether, ^ref, :up}
+    started = System.monotonic_time(:millisecond)
+    assert :ok = Tether.cast(client, {:note, :binary.copy("x", 8_000_000)})
+    assert_receive {:read, _bytes}, 60_000
+    took = System.monotonic_time(:millisecond) - started
+    assert took > 3_000, "it was read in #{took} ms: the reader was not slow"
+    refute_received {:tether, ^ref, _}
+    assert Tether.Test.Peers.info(client).status == :up
+
+    GenServer.stop(client)
+    send(reader, :close)
+    :gen_tcp.close(listen)
+  end
+
   # What a slow reader reads until the frame it waits for is whole: the
   # pace of a network, not a test waiting on something. It answers each
-  # ping once it has read it, or no more of the message would come.
-  defp slowly(s, acc, answered \\ 0) do
+  # ping once it has read it, or no more of the message would come before
+  # send_timeout; or none of them.
+  defp slowly(s, acc, answered \\ 0)
+
+  defp slowly(s, acc, :none) do
+    if whole?(acc) do
+      acc
+    else
+      {:ok, data} = :gen_tcp.recv(s, 0, 30_000)
+      Process.sleep(50)
+      slowly(s, acc <> data, :none)
+    end
+  end
+
+  defp slowly(s, acc, answered) do
     if whole?(acc) do
       acc
     else
