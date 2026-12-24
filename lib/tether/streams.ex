@@ -73,6 +73,8 @@ defmodule Tether.Streams do
       # The handlers still running of streams that are over, and whether
       # each was reset (and so is stopped in time).
       left: %{},
+      # How long such a one has.
+      handler_ms: @handler_ms,
       # Why streams that ended badly did, for whoever asks after.
       why: %{},
       said: :queue.new()
@@ -84,10 +86,15 @@ defmodule Tether.Streams do
   are still running from the last.
   """
   @spec again(t()) :: t()
-  def again(t), do: %{new(t.role, t.limit, t.window) | left: t.left}
+  def again(t),
+    do: %{new(t.role, t.limit, t.window) | left: t.left, handler_ms: t.handler_ms}
 
   # Whether every place is taken.
   defp full?(t), do: map_size(t.open) + map_size(t.left) >= t.limit
+
+  @doc "How many places are held by streams that are over, their handlers still running."
+  @spec ending(t()) :: non_neg_integer()
+  def ending(t), do: map_size(t.left)
 
   @doc "How many streams are open."
   @spec size(t()) :: non_neg_integer()

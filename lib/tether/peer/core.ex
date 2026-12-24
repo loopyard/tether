@@ -401,6 +401,7 @@ defmodule Tether.Peer.Core do
       running_bytes: core.running_bytes,
       syncs: map_size(core.syncs),
       streams: Streams.size(core.streams),
+      streams_ending: Streams.ending(core.streams),
       # Casts sent on this connection that the other side has not yet
       # said it handled, and the window they are held to.
       unacknowledged: if(sending, do: sending.next - sending.acked, else: 0),
@@ -2196,7 +2197,8 @@ defmodule Tether.Peer.Core do
         core = put_stream(core, id, %{stream | reset?: true})
 
         if handler,
-          do: emit(core, {:start_timer, stream_timer(core, :handler, id), Streams.handler_ms()}),
+          do:
+            emit(core, {:start_timer, stream_timer(core, :handler, id), core.streams.handler_ms}),
           else: core
 
       _ ->

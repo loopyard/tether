@@ -57,6 +57,22 @@ defmodule Tether.StreamTest.Handler do
      end}
   end
 
+  # Gives the stream to the test and goes on, saying what it is told.
+  def handle_stream(:gives, peer) do
+    {:accept,
+     fn stream ->
+       Process.flag(:trap_exit, true)
+       :ok = Stream.controlling_process(stream, peer.assigns.test)
+       tell(peer, {:gave, self(), stream})
+
+       receive do
+         {:tether_stream, _, _} = message -> tell(peer, {:told, message})
+       end
+
+       Process.sleep(:infinity)
+     end}
+  end
+
   # Gives the stream to the test, which does with it as it likes.
   def handle_stream(:give, peer) do
     {:accept,
@@ -533,8 +549,20 @@ defmodule Tether.StreamTest do
       {stream, handler}
     end
 
+    # No handler's time runs out while the test does, however slow it is.
+    defp patient(peer) do
+      :sys.replace_state(peer, &put_in(&1.core.streams.handler_ms, 3_600_000))
+      peer
+    end
+
+    defp places(peer) do
+      {:ok, info} = Tether.info(peer)
+      {info.streams, info.streams_ending}
+    end
+
     test "opened and reset over and over, no more handlers run than max_streams" do
       {_l, c, s} = pair(server: [max_streams: 3])
+      patient(s)
 
       # Each opened and reset at once; the handlers go on, so all but the
       # first three are refused.
@@ -593,18 +621,56 @@ defmodule Tether.StreamTest do
       end
     end
 
-    test "a handler that takes no notice of a reset is stopped, and its place is the next stream's" do
+    test "Tether.info/1 says which places are held by handlers of streams that are over" do
+      {_l, c, s} = pair(server: [max_streams: 2])
+      patient(s)
+      {one, handler} = deaf(c)
+      {_two, _} = deaf(c)
+      assert places(s) == {2, 0}
+
+      :ok = Stream.reset(one)
+      assert eventually(fn -> places(s) == {1, 1} end)
+      # The side that opened it holds nothing more of it.
+      assert places(c) == {1, 0}
+      assert {:error, {:refused, :busy}} = Stream.open(c, :once)
+
+      send(handler, :return)
+      assert eventually(fn -> places(s) == {1, 0} end)
+      assert {:ok, _} = Stream.open(c, :once)
+    end
+
+    test "a handler whose time is up is killed, and its place is the next stream's" do
       {_l, c, s} = pair(server: [max_streams: 1])
+      patient(s)
       {stream, handler} = deaf(c)
       ref = Process.monitor(handler)
       :ok = Stream.reset(stream)
-      reset_at = System.monotonic_time(:millisecond)
-      assert {:error, {:refused, :busy}} = Stream.open(c, :echo)
+      assert eventually(fn -> places(s) == {0, 1} end)
+      assert {:error, {:refused, :busy}} = Stream.open(c, :once)
 
-      assert_receive {:DOWN, ^ref, _, _, :killed}, 15_000
-      assert System.monotonic_time(:millisecond) - reset_at >= Tether.Streams.handler_ms() - 10
-      assert eventually(fn -> handlers(s) == 0 end)
-      assert {:ok, _} = Stream.open(c, :echo)
+      # The timer, when the test says so and not when the clock does.
+      [timer] = for {{_, _, :handler, _} = tag, _} <- :sys.get_state(s).timers, do: tag
+      send(s, timer)
+      assert_receive {:DOWN, ^ref, _, _, :killed}, 60_000
+      assert eventually(fn -> places(s) == {0, 0} end)
+      assert {:ok, _} = Stream.open(c, :once)
+    end
+
+    test "a handler has the whole of its time after a reset, also one that gave its stream away" do
+      {_l, c, _s} = pair()
+      {:ok, stream} = Stream.open(c, :gives)
+      assert_receive {:gave, handler, theirs}, 60_000
+      ref = Process.monitor(handler)
+
+      # Read before the reset is sent, so before the other side's clock
+      # starts: a slow machine only makes the wait longer.
+      before = System.monotonic_time(:millisecond)
+      :ok = Stream.reset(stream, :enough)
+      # The owner is told, and the handler, which would say so, is not.
+      assert_receive {:tether_stream, ^theirs, {:closed, {:reset, :enough}}}, 60_000
+      assert_receive {:DOWN, ^ref, _, _, :killed}, 60_000
+      assert System.monotonic_time(:millisecond) - before >= Tether.Streams.handler_ms()
+      refute_received {:told, _}
     end
   end
 

@@ -338,13 +338,21 @@ frees the place before the other side reads the end. One that calls
 `close/1` and goes on has it until it returns.)
 
 After a reset, by either side, a handler has 5 seconds to read what had
-come and return. One
-that uses the stream finds out at its next call, or from the message
-`{:tether_stream, stream, {:closed, reason}}`; one that does neither is
-stopped, so a stuck handler can't keep its place from the streams after
-it. A handler whose stream ended well is not hurried: it runs to its own
-end, and has its place until then (on a client, through the next
-connection too).
+come and return. One that uses the stream finds out at its next call, or
+from the message `{:tether_stream, stream, {:closed, reason}}`. One still
+running then is killed, so a stuck handler can't keep its place from the
+streams after it. A handler that gave its stream away with
+`controlling_process/2` is not told of the reset, which goes to the new
+owner, and is still killed after the 5 seconds.
+
+The kill can't be trapped: `Process.flag(:trap_exit, true)` doesn't stop
+it, and an `after` block doesn't run. Cleanup that may take longer than 5
+seconds belongs in a process of your own that is not linked to the
+handler and monitors it.
+
+A handler whose stream ended well is not hurried: it runs to its own end,
+and has its place until then (on a client, through the next connection
+too).
 
 So no byte is lost without its owner being told the stream did not end
 well: a read ends in `:eof` only if the other side closed its direction

@@ -153,7 +153,7 @@ A peer too busy to answer within the timeout (a second) is `{pid, {:error, :time
 
 `quiet_ms` counts from anything the other side sent, part of a frame included; `answered_ms` from the last ping it answered, and `unanswered_pings` is how many it has not answered yet. On a link busy with a big frame the first stays low while the second grows: the pings wait behind it. One or two unanswered is a busy link; more is a far end that has stopped answering. `address` is the other side's `{ip, port}`, and over TLS `tls` is the session's version and cipher.
 
-`Tether.streams/1` lists a connection's open streams. A stream whose `credit_wait_ms` grows is one whose reader is behind: its sender has sent a window and waits for the other side to read.
+`Tether.streams/1` lists a connection's open streams. A stream whose `credit_wait_ms` grows is one whose reader is behind: its sender has sent a window and waits for the other side to read. In `Tether.info/1`, `streams` is how many are open, and `streams_ending` how many are over with their handler on this side still running. The two together are held to `max_streams`.
 
 ## Close one connection
 
@@ -173,6 +173,7 @@ Its client dials again after its backoff, so this is for a connection that is st
 | `call/3` returns `{:remote, :busy}` | The other side's `running` and `running_bytes`, against its `max_calls` and `max_call_bytes`: its handlers are slow, or the calls are big. On a listener, also its `held_bytes` against `max_listener_bytes`: all its connections together hold that much |
 | `call/3` returns `:busy` | `pending` against `max_waiting` (answers are slow to come), or `send_queue` |
 | `send_queue` stays up | The other side reads slowly, or the link is slow: `rtt_ms` and `quiet_ms`. Past twice `max_send_queue_bytes` the connection is closed as `:overloaded` |
+| `Tether.Stream.open/3` returns `{:refused, :busy}` | The other side's `streams` and `streams_ending`, against its `max_streams`. If `streams_ending` stays up, handlers there go on long after their streams are over. On a listener, also `held_bytes` against `max_listener_bytes` |
 | Calls time out | `rtt_ms` (it counts the time queued behind other frames), the other side's `running`, and `[:tether, :handler, :stop]` durations there |
 | Connections end as `:silent` | `quiet_ms` was past `dead_after_ms`: the other side, or the path to it, stopped. `rtt_ms` before it says whether it was slowing down |
 | Connections end as `:stuck` | A cast handler ran past `cast_handler_timeout`: `[:tether, :handler, :timeout]` with `what: :cast` names the message |
