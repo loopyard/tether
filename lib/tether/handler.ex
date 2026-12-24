@@ -116,7 +116,8 @@ defmodule Tether.Handler do
 
   `{:accept, fun}` accepts it: `fun` is run with the stream in the same
   process, which owns it, and when `fun` returns this side's direction is
-  closed. `{:refuse, reason}` refuses it, and the opener is given
+  closed. The stream counts in `max_streams:` until `fun` has returned; once
+  it is reset, `fun` has 5 seconds to return and is then stopped. `{:refuse, reason}` refuses it, and the opener is given
   `{:error, {:refused, reason}}`; `reason` is plain data of at most 1 KB.
   No clause for `open`, or no `handle_stream/2` at all, is a refusal
   `:not_understood`; one that raises is `:raised`, and anything else it

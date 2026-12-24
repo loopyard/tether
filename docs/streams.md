@@ -328,6 +328,22 @@ anything else is `{:refused, :bad_reply}`.
 | the connection ends, and it was opened without `resume:` | over: waiting calls return `{:error, :disconnected}`, the owner is told `{:closed, :disconnected}`, and a handler's process is stopped, as a call's is |
 | the other side resets | waiting and later calls return `{:error, {:reset, reason}}`, after whatever had already come; the owner is told |
 
+**A stream has its place until its handler has ended.** It counts in
+`max_streams:` while it is open, and after that for as long as this
+side's handler of it still runs, however it ended. So the other side
+never has more handlers running here than it may have streams open. An
+opener whose streams are all taken is refused `:busy`, and can try again
+once a handler has returned.
+
+After a reset, by either side, a handler has 5 seconds to read what had
+come and return. One
+that uses the stream finds out at its next call, or from the message
+`{:tether_stream, stream, {:closed, reason}}`; one that does neither is
+stopped, so a stuck handler can't keep its place from the streams after
+it. A handler whose stream ended well is not hurried: it runs to its own
+end, and has its place until then (on a client, through the next
+connection too).
+
 So no byte is lost without its owner being told the stream did not end
 well: a read ends in `:eof` only if the other side closed its direction
 and every byte before it was read.
@@ -475,9 +491,10 @@ its handler has returned, so a peer that opens and resets in a loop is
 refused `:busy` and never has more handlers running than streams. The
 kept streams of an id are counted apart from the ordinary ones of its
 connection, so an id that is back while its kept streams still wait can
-have both: up to twice `max_streams:` handlers. A handler still running after a reset is stopped once a pause's time has
-passed (at least 5 seconds); one whose stream ended cleanly runs to its
-own end.
+have both: up to twice `max_streams:` handlers. A handler still running
+after a reset is stopped once a pause's time has passed (at least the 5
+seconds of any stream); one whose stream ended cleanly runs to its own
+end.
 
 | While it is paused | Then |
 |---|---|

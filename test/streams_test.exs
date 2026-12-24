@@ -32,6 +32,37 @@ defmodule Tether.StreamsTest do
       assert {:error, :busy} = Streams.next(%{Streams.new(:client, 1, 100) | next: @max + 2})
     end
 
+    test "a stream that is over has its place until its handler has ended" do
+      t = Streams.new(:server, 2, 100)
+      handler = {7, 1}
+      {:ok, t} = Streams.theirs(t, 1, 10)
+      one = %{Streams.stream(:deciding, :x, 100, 10, 0) | handler: handler}
+
+      # While it is open, and once it is over; not twice.
+      t = Streams.put(t, 1, one)
+      t = Streams.delete(t, 1, :closed)
+      assert Streams.size(t) == 0
+      assert {:ok, t} = Streams.theirs(t, 3, 10)
+      t = Streams.put(t, 3, %{Streams.stream(:deciding, :x, 100, 10, 0) | handler: {7, 3}})
+      assert {:busy, t} = Streams.theirs(t, 5, 10)
+      assert {:error, :busy} = Streams.next(t)
+
+      # On the next connection too, whose ids start again.
+      next = Streams.again(t)
+      assert {:ok, next} = Streams.theirs(next, 1, 10)
+      next = Streams.put(next, 1, %{one | handler: {8, 1}})
+      assert {:busy, _} = Streams.theirs(next, 3, 10)
+      next = Streams.handler_ended(next, handler)
+      assert {:open, %{handler: {8, 1}}} = Streams.which(next, 1)
+      assert {:ok, _} = Streams.theirs(next, 3, 10)
+
+      # One whose handler ended first frees its place when it is over.
+      t = Streams.handler_ended(t, {7, 3})
+      assert {:busy, t} = Streams.theirs(t, 7, 10)
+      t = Streams.delete(t, 3, :closed)
+      assert {:ok, _} = Streams.theirs(t, 9, 10)
+    end
+
     test "the other side's: its own kind, each bigger than its last, within the largest" do
       t = Streams.new(:server, 2, 100)
       assert {:ok, t} = Streams.theirs(t, 1, 10)
