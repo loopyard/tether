@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Model-checks Peer.tla, Casts.tla and Resume.tla with TLC: each config below must
+# Model-checks Peer.tla and Casts.tla with TLC: each config below must
 # pass, or (a control) must break the property it names. Exits non-zero if
 # any comes out otherwise.
 #
@@ -17,7 +17,7 @@ status=0
 only="${1:-}"
 
 # tlc CONFIG EXPECT SPEC [UNREACHABLE]
-#   EXPECT: pass, the invariant or action property that must break, or "temporal" for a
+#   EXPECT: pass, the invariant that must break, or "temporal" for a
 #   temporal property that must break. UNREACHABLE: the actions of SPEC
 #   that this config cannot fire, and why is in the comment above it.
 tlc() {
@@ -37,7 +37,7 @@ tlc() {
     temporal)
       grep -q "Temporal properties were violated" "$log" || { echo "!! $cfg: expected a temporal property to be violated, see $log"; status=1; } ;;
     *)
-      grep -qE "(Invariant|Action property) $expect is violated" "$log" || { echo "!! $cfg: expected $expect to be violated, see $log"; status=1; } ;;
+      grep -q "Invariant $expect is violated" "$log" || { echo "!! $cfg: expected $expect to be violated, see $log"; status=1; } ;;
   esac
 }
 
@@ -122,30 +122,4 @@ tlc CastsAckOnReceipt.cfg A2 Casts.tla
 # L5's control: a sender that keeps to the count and not the bytes is
 # closed as overloaded.
 tlc CastsIgnoreBytes.cfg NeverOverloaded Casts.tla
-
-# --- Resume.tla ---
-# A stream that outlives its connection: two bytes each way at most, two
-# cuts, and either side may reset.
-tlc Resume.cfg pass Resume.tla
-# Three bytes and a wider window on one side; no resets, to stay small.
-tlc ResumeWide.cfg pass Resume.tla "Abort"
-tlc ResumeFromRead.cfg Exact Resume.tla
-tlc ResumeLetsGo.cfg Held Resume.tla
-tlc ResumeEndOnce.cfg Ends Resume.tla
-# Two bugs the model found in Tether.Resume before it was released: what
-# was read while a leg was opening was never said, and the sender waited
-# for ever; and a side whose bytes a reset had let go took the next hello
-# as a lie.
-tlc ResumeToldLate.cfg Ends Resume.tla
-tlc ResumeStrict.cfg NeverBroken Resume.tla
-# And one a slow machine found: the hello of a leg that is gone, read
-# after a newer leg's.
-tlc ResumeAnyLeg.cfg Exact Resume.tla
-# A leg's first word from each side answers what came before it, so an end
-# said again on it was answered already: answered twice, it breaks the
-# rule that nothing is said twice on a leg.
-tlc ResumeOweAgain.cfg NeverBroken Resume.tla
-# What a review found: a reset that crossed the other side's last word
-# undid a clean end.
-tlc ResumeUndone.cfg Stays Resume.tla
 exit $status

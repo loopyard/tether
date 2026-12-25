@@ -25,15 +25,15 @@ defmodule Tether.Test.Wire do
         name,
         versions \\ [1],
         nonce \\ :crypto.strong_rand_bytes(32),
-        revisions \\ [5, 6, revision()]
+        revisions \\ [5, revision()]
       ),
       do: {:hello, pack(revisions), name, pack(versions), max_frame(), nonce}
 
   @doc "The handshake's revision, the newest a real peer of this build speaks."
-  def revision, do: 7
+  def revision, do: 6
 
   @doc "The revisions a real peer of this build says it speaks, as they go on the wire."
-  def revisions, do: pack([5, 6, revision()])
+  def revisions, do: pack([5, revision()])
 
   @doc "The largest frame a side reads, as it says it: 32 bits (a real peer's default, 1 MB)."
   def max_frame(bytes \\ 1_048_576), do: <<bytes::32>>
@@ -125,8 +125,7 @@ defmodule Tether.Test.Wire do
 
   Options: `protocol:` (the name to say, "demo" unless given),
   `versions:` (`[1]`), `revisions:` (a real peer's), `first:` (a whole
-  first frame instead), `hello:`, `proof:`, `here:`, `socket:` (one that
-  `open/1` gave before).
+  first frame instead), `hello:`, `proof:`, `here:`.
   """
   def handshake(port, opts \\ []) do
     name = Keyword.get(opts, :protocol, "demo")
@@ -141,7 +140,7 @@ defmodule Tether.Test.Wire do
         )
       end)
 
-    s = Keyword.get_lazy(opts, :socket, fn -> open(port) end)
+    s = open(port)
     :ok = send_term(s, first)
 
     case recv_term(s) do

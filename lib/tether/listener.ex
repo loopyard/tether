@@ -29,21 +29,19 @@ defmodule Tether.Listener do
 
   ## Its processes
 
-  A listener is a `Supervisor` of four children, `:rest_for_one`,
+  A listener is a `Supervisor` of three children, `:rest_for_one`,
   started in this order:
 
     * the registrar (`Tether.Listener.Registrar`), which holds the
       listening socket and carries out what `Tether.Listener.Registry`'s
       and `Tether.Listener.Admission`'s rules say to do;
-    * what keeps the streams opened with `resume:` (`Tether.Stream.open/3`)
-      while their connections come and go;
     * a `DynamicSupervisor` of the server peers;
     * the acceptor (`Tether.Listener.Acceptor`), which takes each
       connection and asks the registrar for a peer to hand it to.
 
   So a stop is ordered and waits: the acceptor goes first and nothing new
   comes in; then each peer, its handlers given `shutdown_grace_ms:` to
-  finish; then the streams still kept; last the registrar, which closes the listening socket. When the
+  finish; last the registrar, which closes the listening socket. When the
   stop returns, nothing the listener started is running.
 
   An acceptor that crashes, or a peers' supervisor, is started again by
@@ -186,7 +184,7 @@ defmodule Tether.Listener do
     end
   end
 
-  # Started empty, and its children added one by one: so the
+  # Started empty, and its three children added one by one: so the
   # options, which may hold a secret given as a value, are neither this
   # supervisor's own argument nor in a child spec it keeps (a supervisor
   # keeps no arguments for a `:temporary` child). Whatever `:sys.get_status/1`
@@ -229,12 +227,6 @@ defmodule Tether.Listener do
         restart: :temporary,
         significant: true
       },
-      # Streams that outlive a connection, and so its peer. They stop after
-      # the peers do.
-      Tether.Stream.Keepers.child_spec(
-        {name(sup, :keepers), name(sup, :registrar), options.hibernate_after}
-      )
-      |> Map.merge(%{restart: :permanent, shutdown: 5_000}),
       %{
         id: :peers,
         start:
@@ -299,8 +291,8 @@ defmodule Tether.Listener do
     do: {options.transport, options.port, Map.take(options, [:ip, :address, :path])}
 
   @doc false
-  # A part of the listener `sup`, by name.
-  @spec name(pid(), :registrar | :peers | :keepers) :: {:via, Registry, {atom(), term()}}
+  # A part of the listener `sup`, by name: `:registrar` or `:peers`.
+  @spec name(pid(), :registrar | :peers) :: {:via, Registry, {atom(), term()}}
   def name(sup, part), do: {:via, Registry, {@names, {part, sup}}}
 
   @doc false
@@ -475,13 +467,7 @@ defmodule Tether.Listener.Registrar do
           listen: listen,
           sup: sup,
           grace: grace(opts),
-          peer: %{
-            given
-            | listener: self(),
-              role: :server,
-              budget: budget,
-              keepers: Tether.Listener.name(sup, :keepers)
-          },
+          peer: %{given | listener: self(), role: :server, budget: budget},
           budget: budget,
           # A peer is given this long to stop: its handlers' grace, and
           # a little for itself.
@@ -626,13 +612,6 @@ defmodule Tether.Listener.Registrar do
   def handle_info({:forget, id, mark}, state),
     do: {:noreply, %{state | registry: Registry.forget(state.registry, id, mark)}}
 
-  # The process that keeps streams across connections holds some of the
-  # budget itself: given back, as a peer's is, however it goes.
-  def handle_info({:holds, pid}, state) do
-    Process.monitor(pid)
-    {:noreply, state}
-  end
-
   # Exits of linked processes (for :memory, the listening socket, which
   # the acceptor finds closed) and anything else.
   def handle_info(_message, state), do: {:noreply, state}
@@ -646,10 +625,7 @@ defmodule Tether.Listener.Registrar do
         {others, admission} = Admission.overtaken(state.admission, pid, id)
         for other <- others, do: send(other, :overtaken)
         state = settled(%{state | admission: admission, registry: registry}, pid)
-        # Which of an id's connections is the newer, for what outlives them
-        # (Tether.Stream.Keepers): the order in which they took it.
-        at = System.unique_integer([:monotonic])
-        {:reply, {:ok, at}, state |> apply_effects(effects) |> index(id)}
+        {:reply, :ok, state |> apply_effects(effects) |> index(id)}
 
       {:error, :replaced, _registry} ->
         {:reply, {:error, :replaced}, settled(state, pid)}

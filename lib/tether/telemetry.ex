@@ -78,16 +78,7 @@ defmodule Tether.Telemetry do
       `:open`, and `:reason`: `:normal` (both directions closed and
       read), `:reset` (by this side), `:remote_reset`, `:closed` (its
       owner ended, the other direction still open), `:owner_down`,
-      `:timeout` (a send waited too long) or `:disconnected`. A stream
-      opened with `resume:` has an `:open` and a `:close` for each
-      connection it crosses, and two more of its own:
-    * `[:tether, :stream, :pause]`: its connection ended, and it waits
-      for another. Measurements: `:held`, the bytes sent and not known to
-      be read. Metadata: `:name`, `:role`, `:id`, `:version`, `:open` and
-      `:side`.
-    * `[:tether, :stream, :resume]`: it carries on. Measurements:
-      `:duration`, how long it waited (native time units). Metadata as
-      for `:pause`.
+      `:timeout` (a send waited too long) or `:disconnected`.
     * `[:tether, :handler, :start | :stop | :exception]`: a handler of
       this side's ran, in the process it runs in, through
       `:telemetry.span/3`. Metadata: `:name`, `:role`, `:id`, `:what`
@@ -259,29 +250,6 @@ defmodule Tether.Telemetry do
       [:tether, :stream, :close],
       %{duration: duration, bytes_in: bytes_in, bytes_out: bytes_out},
       meta(state, %{stream: stream, open: open, side: side, reason: reason})
-    )
-  end
-
-  # A stream that outlives its connection (`Tether.Stream.open/3`'s
-  # `resume:`) waits for the next: `held` bytes are kept to send again.
-  @doc false
-  @spec stream_pause(map(), atom(), :opened | :accepted, non_neg_integer()) :: :ok
-  def stream_pause(meta, open, side, held) do
-    :telemetry.execute(
-      [:tether, :stream, :pause],
-      %{held: held},
-      Map.merge(meta, %{open: open, side: side})
-    )
-  end
-
-  # And is carried on, having waited `ms`.
-  @doc false
-  @spec stream_resume(map(), atom(), :opened | :accepted, non_neg_integer()) :: :ok
-  def stream_resume(meta, open, side, ms) do
-    :telemetry.execute(
-      [:tether, :stream, :resume],
-      %{duration: System.convert_time_unit(ms, :millisecond, :native)},
-      Map.merge(meta, %{open: open, side: side})
     )
   end
 

@@ -347,17 +347,6 @@ defmodule Tether.Options do
           "they are read. On a listener, each stream a client opens holds its window of " <>
           "`max_listener_bytes:` while it is open"
     },
-    stream_resume_ms: %{
-      side: :both,
-      check: {:ms, 0},
-      default: 60_000,
-      limit: true,
-      group: "Limits",
-      doc:
-        "the longest this side keeps a stream opened with `resume:` for its connection to " <>
-          "be made again (`Tether.Stream.open/3`), whatever the other side asked for; `0` " <>
-          "keeps none, and such a stream ends with its connection as any other"
-    },
     max_frame_bytes: %{
       side: :both,
       check: {:count, 1, @max_frame},
@@ -485,8 +474,6 @@ defmodule Tether.Options do
     role: %{side: :both, check: :any, default: :client, internal: true, doc: ""},
     listener: %{side: :both, check: :any, default: nil, internal: true, doc: ""},
     budget: %{side: :both, check: :any, default: nil, internal: true, doc: ""},
-    # Who keeps this listener's resumable streams (Tether.Stream.Keepers).
-    keepers: %{side: :both, check: :any, default: nil, internal: true, doc: ""},
     # The handshake revisions to speak, in place of this build's own: for
     # tests, to be a build from before a revision.
     revisions: %{side: :both, check: :any, default: nil, internal: true, doc: ""}

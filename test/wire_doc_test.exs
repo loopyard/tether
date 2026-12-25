@@ -140,7 +140,7 @@ defmodule Tether.WireDocTest do
         hex(
           Codec.encode({:hello, pack([5]), "tiny", pack([1, 2]), <<1_048_576::32>>, nonce(0x11)})
         ),
-      "frame.refused.handshake" => hex(Codec.encode({:refused, :handshake, pack([5, 6, 7])}))
+      "frame.refused.handshake" => hex(Codec.encode({:refused, :handshake, pack([5, 6])}))
     }
   end
 
@@ -396,8 +396,8 @@ defmodule Tether.WireDocTest do
 
     # Each side's revisions as the page packs them, and the pick; and
     # the largest frame each reads, 4 bytes.
-    assert crevisions == pack([5, 6, 7]) and srevisions == pack([5, 6, 7]) and revision == 7
-    assert client.revision == 7 and server.revision == 7
+    assert crevisions == pack([5, 6]) and srevisions == pack([5, 6]) and revision == 6
+    assert client.revision == 6 and server.revision == 6
     assert cframe == 1_048_576 and sframe == 2_097_152
     assert client.max_frame_bytes == sframe and server.max_frame_bytes == cframe
     {:proof, proof_mac, proof_bytes} = proof
@@ -445,7 +445,7 @@ defmodule Tether.WireDocTest do
 
                  t =
                    Canonical.encode(
-                     {5, [5], [5, 6, 7], "tiny", [1], [1], 1, 1_048_576, 1_048_576, nonce(0x11),
+                     {5, [5], [5, 6], "tiny", [1], [1], 1, 1_048_576, 1_048_576, nonce(0x11),
                       snonce, ""}
                    )
 
@@ -498,7 +498,7 @@ defmodule Tether.WireDocTest do
       refused.([], callbacks(), [
         :erlang.term_to_binary({:hello, 5, String.duplicate("a", 1_000)}, compressed: 9)
       ]),
-      refused.([], callbacks(), [hello(revisions: pack([8]))]),
+      refused.([], callbacks(), [hello(revisions: pack([7]))]),
       refused.([], callbacks(), [Codec.encode({:nope})]),
       refused.([], callbacks(), [hello(name: "other")]),
       refused.([], callbacks(), [hello(versions: pack([2, 3]))]),
@@ -516,7 +516,7 @@ defmodule Tether.WireDocTest do
 
     # With no revision in common the server says its own, in the frame
     # the page gives, byte for byte.
-    assert {:refuse, none, :handshake} = serve([], callbacks(), [hello(revisions: pack([8, 9]))])
+    assert {:refuse, none, :handshake} = serve([], callbacks(), [hello(revisions: pack([7, 8]))])
     assert hex(Codec.encode(none)) == vectors()["frame.refused.handshake"]
 
     assert "server" ==
@@ -580,7 +580,7 @@ defmodule Tether.WireDocTest do
     version: 1,
     their_hello: %{},
     window: {1_000, 16_777_216},
-    revision: 7,
+    revision: 6,
     max_frame_bytes: 1_048_576,
     id: :shop,
     assigns: %{}
@@ -812,15 +812,6 @@ defmodule Tether.WireDocTest do
       {:replaced, [{Handshake.replaced_frame(@secret, "t"), nil}]} | made
     ]
 
-    # One that is to outlive the connection, and one carried on.
-    {key, hello} = {<<0::128>>, <<0::192>>}
-    ask = {:stream_keep, Codec.encode(:echo), key, hello, 5_000}
-    {_, effects} = Core.handle(client, {:request, caller(), ask, 0})
-    made = [{:keep, sent(effects)} | made]
-    ask = {:stream_resume, Codec.encode(:echo), key, hello, 5_000}
-    {_, effects} = Core.handle(client, {:request, caller(), ask, 0})
-    made = [{:resume, sent(effects)} | made]
-
     # A stream, each side: this side opens one, and the other accepts
     # one, refuses one (over its max_streams), sends, credits, ends and
     # resets.
@@ -856,7 +847,7 @@ defmodule Tether.WireDocTest do
 
     made = [{:reset, lane(effects)} | made]
 
-    for tag <- [:keep, :resume, :open, :accept, :refuse, :bytes, :credit, :end, :reset] do
+    for tag <- [:open, :accept, :refuse, :bytes, :credit, :end, :reset] do
       assert made[tag] != [], "no #{tag} was made"
     end
 
@@ -879,8 +870,6 @@ defmodule Tether.WireDocTest do
       {:replaced, 2} => {:replaced, :binary.copy(<<0>>, 32)},
       {:part, 2} => {:part, "x"},
       {:open, 4} => {:open, :theirs, Codec.encode(:echo), 65_536},
-      {:keep, 6} => {:keep, :theirs, Codec.encode(:echo), 65_536, <<0::128>>, <<0::192>>},
-      {:resume, 5} => {:resume, :theirs, 65_536, <<0::128>>, <<0::192>>},
       {:accept, 3} => {:accept, :mine, 65_536},
       {:refuse, 3} => {:refuse, :mine, Codec.encode(:busy)},
       {:bytes, 3} => {:bytes, :open, "x"},
@@ -910,31 +899,6 @@ defmodule Tether.WireDocTest do
     # And one the page doesn't list closes it.
     assert closed(take(:client, {:bogus, 1})) == [:not_an_envelope]
     assert closed(take(:server, {:replaced, <<0::256>>})) == [:not_an_envelope]
-  end
-
-  test "the pieces of a stream that outlives its connection are the ones on the page" do
-    alias Tether.Resume
-
-    made =
-      for said <- [
-            {:bytes, "x"},
-            {:taken, 1},
-            :end,
-            {:reset, "r"},
-            {:done, :end},
-            {:done, :reset}
-          ] do
-        bytes = IO.iodata_to_binary(Resume.encode(said))
-        assert {:ok, ^said, _} = Resume.decode(Resume.more(Resume.reading(), bytes))
-        hex(binary_part(bytes, 0, 1))
-      end
-
-    documented = for [_, bytes | _] <- table("pieces"), do: code(bytes)
-    assert documented == made
-    assert IO.iodata_to_binary(Resume.encode({:bytes, "xyz"})) == <<0, 3::32, "xyz">>
-    assert IO.iodata_to_binary(Resume.encode({:reset, "no"})) == <<3, 2::16, "no">>
-    assert Resume.encode({:taken, 5}) == <<1, 5::64>>
-    assert {<<0::64, 0::64, 9::32, 7::32>>, _} = Resume.hello(Resume.new(9, 7))
   end
 
   # `envelope` arriving: :here at a server still arriving, a reply or a

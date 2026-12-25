@@ -56,7 +56,7 @@ defmodule Tether.StreamWireTest do
     {s, {:ready, 1}} =
       Wire.handshake(
         port,
-        Keyword.merge([protocol: "wire_streams", hello: %{id: System.unique_integer()}], opts)
+        [protocol: "wire_streams", hello: %{id: System.unique_integer()}] ++ opts
       )
 
     s
@@ -137,17 +137,7 @@ defmodule Tether.StreamWireTest do
         [:echo, {:credit, 1, @max}],
         [:echo, {:accept, 1, 10}],
         [:echo, {:reset, 1, :binary.copy("x", 1_025)}],
-        [:echo, {:bytes, 1, :not_bytes}],
-        # A key or a hello of another size, a window that can't be, what
-        # it is for not as bytes.
-        [{:keep, 1, Codec.encode(:echo), 10, <<0::120>>, <<0::192>>}],
-        [{:keep, 1, Codec.encode(:echo), 10, <<0::128>>, <<0::184>>}],
-        [{:keep, 1, Codec.encode(:echo), 0, <<0::128>>, <<0::192>>}],
-        [{:keep, 1, :echo, 10, <<0::128>>, <<0::192>>}],
-        [{:keep, 2, Codec.encode(:echo), 10, <<0::128>>, <<0::192>>}],
-        [{:resume, 1, 10, <<0::136>>, <<0::192>>}],
-        [{:resume, 1, 10, <<0::128>>, <<>>}],
-        [{:resume, 1, 10, :key, <<0::192>>}]
+        [:echo, {:bytes, 1, :not_bytes}]
       ]
 
       for frames <- hostile do
@@ -180,190 +170,6 @@ defmodule Tether.StreamWireTest do
       assert answers?(s)
       :ok = open(s, 1, :echo)
       assert closed?(s)
-    end
-  end
-
-  describe "a stream that outlives its connection, written by hand from the page" do
-    @key :binary.copy(<<7>>, 16)
-
-    defp hello(got, read, window \\ 1_000, ms \\ 5_000),
-      do: <<got::64, read::64, window::32, ms::32>>
-
-    defp piece(bytes), do: <<0, byte_size(bytes)::32, bytes::binary>>
-
-    # What comes on the leg until it is `n` bytes or more.
-    defp leg(s, id, n, read \\ "") do
-      if byte_size(read) >= n do
-        read
-      else
-        {:ok, {:bytes, ^id, more}} = until(s, &match?({:bytes, ^id, _}, &1))
-        leg(s, id, n, read <> more)
-      end
-    end
-
-    defp keep(s, id, what, key \\ @key),
-      do: Wire.send_term(s, {:keep, id, Codec.encode(what), 65_536, key, hello(0, 0)})
-
-    defp ended(s, id),
-      do: until(s, &(match?({:reset, ^id, _}, &1) or match?({:refuse, ^id, _}, &1)))
-
-    test "carries on from the offsets the page gives, and says its end until it is heard", %{
-      port: port
-    } do
-      id = System.unique_integer()
-      s = client(port, hello: %{id: id})
-      :ok = keep(s, 1, :echo)
-      assert {:ok, {:accept, 1, _}} = until(s, &match?({:accept, 1, _}, &1))
-      :ok = Wire.send_term(s, {:bytes, 1, piece("hello, ")})
-      expected = hello(0, 0) <> piece("hello, ")
-      assert leg(s, 1, byte_size(expected)) == expected
-      :gen_tcp.close(s)
-
-      # This side got four of the seven bytes echoed, and says so. The
-      # rest come, and then what is sent now.
-      s = client(port, hello: %{id: id})
-      :ok = Wire.send_term(s, {:resume, 1, 65_536, @key, hello(4, 4)})
-      assert {:ok, {:accept, 1, _}} = until(s, &match?({:accept, 1, _}, &1))
-      expected = hello(7, 7) <> piece("o, ")
-      assert leg(s, 1, byte_size(expected)) == expected
-      :ok = Wire.send_term(s, {:bytes, 1, piece("again") <> <<2>>})
-      # It has the end, and then its own bytes and its own end.
-      said = leg(s, 1, byte_size(piece("again")) + 2)
-      assert :binary.match(said, piece("again")) != :nomatch
-      assert <<4>> == said |> String.replace(piece("again"), "") |> String.replace(<<2>>, "")
-      :gen_tcp.close(s)
-
-      # Not told that this side has its end, it says it again.
-      s = client(port, hello: %{id: id})
-      :ok = Wire.send_term(s, {:resume, 1, 65_536, @key, hello(12, 12)})
-      assert {:ok, {:accept, 1, _}} = until(s, &match?({:accept, 1, _}, &1))
-      assert leg(s, 1, 26) == hello(12, 12) <> <<4, 2>>
-      :ok = Wire.send_term(s, {:bytes, 1, <<4>>})
-      # Now it is over, and it ends the leg; asked again, it says so.
-      assert {:ok, {:end, 1}} = until(s, &match?({:end, 1}, &1))
-      :ok = Wire.send_term(s, {:end, 1})
-      :ok = Wire.send_term(s, {:resume, 3, 65_536, @key, hello(12, 12)})
-      done = Codec.encode(:done)
-      assert {:ok, {:refuse, 3, ^done}} = ended(s, 3)
-      assert answers?(s)
-    end
-
-    test "the key is good only for the id that opened the stream", %{port: port} do
-      id = System.unique_integer()
-      s = client(port, hello: %{id: id})
-      :ok = keep(s, 1, :hold)
-      assert {:ok, {:accept, 1, _}} = until(s, &match?({:accept, 1, _}, &1))
-      :gen_tcp.close(s)
-      other = client(port)
-      gone = Codec.encode(:gone)
-      :ok = Wire.send_term(other, {:resume, 1, 65_536, @key, hello(0, 0)})
-      assert {:ok, {:refuse, 1, ^gone}} = ended(other, 1)
-      s = client(port, hello: %{id: id})
-      :ok = Wire.send_term(s, {:resume, 1, 65_536, @key, hello(0, 0)})
-      assert {:ok, {:accept, 1, _}} = until(s, &match?({:accept, 1, _}, &1))
-    end
-
-    test "what can't be true of it ends the stream, and not the connection", %{port: port} do
-      for bad <- [
-            # A piece of no kind, of no bytes, past the window, read more
-            # than was sent, a reason too long, an answer to nothing said.
-            <<6>>,
-            <<0, 0::32>>,
-            piece(:binary.copy("x", 1_001)),
-            <<1, 1::64>>,
-            <<3, 1_025::16>>,
-            <<4>>,
-            <<5>>,
-            <<2, 0, 1::32, "x">>,
-            <<2, 2>>,
-            <<3, 0::16, 3, 0::16>>
-          ] do
-        s = client(port)
-        :ok = keep(s, 1, :hold)
-        assert {:ok, {:accept, 1, _}} = until(s, &match?({:accept, 1, _}, &1))
-
-        # The leg has the server's window too, 1,000 bytes: more goes once
-        # there is credit for it.
-        {first, rest} = split(bad, 600)
-        :ok = Wire.send_term(s, {:bytes, 1, first})
-
-        if rest != "" do
-          assert {:ok, {:credit, 1, _}} = until(s, &match?({:credit, 1, _}, &1))
-          :ok = Wire.send_term(s, {:bytes, 1, rest})
-        end
-
-        assert {:ok, {:reset, 1, _}} = ended(s, 1), "#{inspect(bad, limit: 12)} was taken"
-        assert answers?(s)
-      end
-    end
-
-    test "a hello that can't be true ends it, and one of an unknown key is refused :gone", %{
-      port: port
-    } do
-      gone = Codec.encode(:gone)
-      busy = Codec.encode(:busy)
-
-      for bad <- [
-            hello(1, 0),
-            hello(0, 1),
-            hello(0, 0, 999),
-            hello(0, 0, 1_000, 5_001),
-            hello(0xFFFFFFFFFFFFFFFF, 0)
-          ] do
-        id = System.unique_integer()
-        s = client(port, hello: %{id: id})
-        :ok = keep(s, 1, :hold)
-        assert {:ok, {:accept, 1, _}} = until(s, &match?({:accept, 1, _}, &1))
-        # A second leg on the connection it has one on: not now.
-        :ok = Wire.send_term(s, {:resume, 3, 65_536, @key, hello(0, 0)})
-        assert {:ok, {:refuse, 3, ^busy}} = ended(s, 3)
-        :gen_tcp.close(s)
-        s = client(port, hello: %{id: id})
-        :ok = Wire.send_term(s, {:resume, 1, 65_536, @key, bad})
-        assert {:ok, {:refuse, 1, ^gone}} = ended(s, 1)
-        # It is gone for good.
-        :ok = Wire.send_term(s, {:resume, 3, 65_536, @key, hello(0, 0)})
-        assert {:ok, {:refuse, 3, ^gone}} = ended(s, 3)
-        assert answers?(s)
-      end
-
-      s = client(port)
-      :ok = Wire.send_term(s, {:resume, 1, 65_536, @key, hello(0, 0)})
-      assert {:ok, {:refuse, 1, ^gone}} = ended(s, 1)
-      assert answers?(s)
-    end
-
-    test "the first hello of no window is refused, and a key in use is not taken again", %{
-      port: port
-    } do
-      s = client(port)
-      open = Codec.encode(:hold)
-      :ok = Wire.send_term(s, {:keep, 1, open, 65_536, @key, hello(0, 0, 0)})
-      assert {:ok, {:refuse, 1, _}} = ended(s, 1)
-      :ok = keep(s, 3, :hold)
-      assert {:ok, {:accept, 3, _}} = until(s, &match?({:accept, 3, _}, &1))
-      :ok = keep(s, 5, :hold)
-      assert {:ok, {:refuse, 5, _}} = ended(s, 5)
-      assert answers?(s)
-    end
-
-    test "a peer on revision 6 has none: either frame closes its connection", %{port: port} do
-      for frame <- [
-            {:keep, 1, Codec.encode(:echo), 10, @key, hello(0, 0)},
-            {:resume, 1, 10, @key, hello(0, 0)}
-          ] do
-        s = client(port, revisions: [5, 6])
-        accepted(s, 1, :hold)
-        assert answers?(s)
-        :ok = Wire.send_term(s, put_elem(frame, 1, 3))
-        assert closed?(s)
-      end
-    end
-
-    defp split(bytes, n) do
-      n = min(n, byte_size(bytes))
-      <<first::binary-size(^n), rest::binary>> = bytes
-      {first, rest}
     end
   end
 
@@ -448,17 +254,6 @@ defmodule Tether.StreamWireTest do
         binary(max_length: 50)
       ])
 
-    key = one_of([constant(<<1::128>>), binary(max_length: 17)])
-    offset = integer(0..3)
-
-    hello =
-      one_of([
-        binary(max_length: 25),
-        map({offset, offset, integer(0..1_001), integer(0..5_000)}, fn {got, read, window, ms} ->
-          <<got::64, read::64, window::32, ms::32>>
-        end)
-      ])
-
     one_of([
       tuple({constant(:open), id, open, n}),
       tuple({constant(:accept), id, n}),
@@ -466,9 +261,7 @@ defmodule Tether.StreamWireTest do
       tuple({constant(:bytes), id, bytes}),
       tuple({constant(:credit), id, n}),
       tuple({constant(:end), id}),
-      tuple({constant(:reset), id, reason}),
-      tuple({constant(:keep), id, open, n, key, hello}),
-      tuple({constant(:resume), id, n, key, hello})
+      tuple({constant(:reset), id, reason})
     ])
   end
 end
