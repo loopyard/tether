@@ -155,17 +155,18 @@ defmodule Tether.MoveExampleTest do
   @moduledoc """
   examples/move.ex, as docs/moving-a-folder.md tells it: a folder moves
   between two Tether peers over TLS on loopback and arrives whole. A
-  link cut for a moment is carried on over; and when it stays away, the
-  plan is refused or the move cancelled, the receiving side's folder is
-  as it was.
+  move the link cut is carried on by the application, sending only what
+  had not arrived; and whatever happens, the folder is in place whole or
+  not there.
   """
   use ExUnit.Case, async: true
   @moduletag :capture_log
 
   import Tether.Test.Helpers
 
-  alias Move.{Folder, Pack}
+  alias Move.Files
   alias Tether.MoveExampleTest.Link
+  alias Tether.Test.Listening
 
   @secret :crypto.strong_rand_bytes(32)
 
@@ -173,25 +174,18 @@ defmodule Tether.MoveExampleTest do
   # with every other test: none of these is a time anything should take.
   @wait 30_000
 
+  @mb 1_000_000
+
   # A studio listening over TLS, and a laptop that dials it through a
-  # `Link`. The test is the laptop's mover. Gives the laptop's client, the
-  # link, and the folder the studio places parts in.
+  # `Link`. The test is the laptop's mover.
   defp pair(opts \\ []) do
     root = Path.join(private_dir(), "studio")
     File.mkdir_p!(root)
     unpacks = start_supervised!(Task.Supervisor)
-    name = :"studio-#{System.unique_integer([:positive])}"
-
-    assigns = %{
-      root: root,
-      max_bytes: Keyword.get(opts, :max_bytes, 64_000_000),
-      unpacks: unpacks,
-      listener: name
-    }
+    assigns = %{root: root, max_bytes: Keyword.get(opts, :max_bytes, 64 * @mb), unpacks: unpacks}
 
     {:ok, studio} =
       Tether.listen(
-        name: name,
         protocol: "move",
         handler: Move.Studio,
         transport: :tls,
@@ -223,21 +217,25 @@ defmodule Tether.MoveExampleTest do
     on_exit(fn -> Tether.stop(laptop) end)
     wait_up(laptop, @wait)
     assert {:ok, %{link: :tls}} = Tether.info(laptop)
-    {laptop, link, root}
+    %{laptop: laptop, link: link, root: root, studio: studio}
   end
 
-  # A working folder: text, an empty file, a script that may be run, a
-  # link, an empty folder, and `raw` bytes that don't compress.
-  defp album(raw) do
+  # A working folder: a little text, an empty file, a script that may be
+  # run, a link, an empty folder, and rolls of `roll` bytes each that
+  # don't compress. In the order they are sent, the rolls come last.
+  defp album(rolls, roll) do
     dir = Path.join(private_dir(), "album")
     File.mkdir_p!(Path.join(dir, "raw/2024"))
     File.mkdir_p!(Path.join(dir, "out"))
-    File.write!(Path.join(dir, "notes.txt"), String.duplicate("Crop the third one.\n", 500))
+    File.write!(Path.join(dir, "notes.txt"), String.duplicate("Crop the third one.\n", 50))
     File.write!(Path.join(dir, ".keep"), "")
-    File.write!(Path.join(dir, "raw/2024/roll.bin"), :crypto.strong_rand_bytes(raw))
     File.write!(Path.join(dir, "export.sh"), "#!/bin/sh\necho exporting\n")
     File.chmod!(Path.join(dir, "export.sh"), 0o755)
-    File.ln_s!("raw/2024/roll.bin", Path.join(dir, "latest"))
+    File.ln_s!("raw/2024/roll-1.bin", Path.join(dir, "latest"))
+
+    for n <- 1..rolls//1,
+        do: File.write!(Path.join(dir, "raw/2024/roll-#{n}.bin"), :crypto.strong_rand_bytes(roll))
+
     dir
   end
 
@@ -257,285 +255,277 @@ defmodule Tether.MoveExampleTest do
         do: entry
   end
 
-  # A pack of `folder` in memory, and the same read back piece by piece.
-  defp packed(folder) do
-    {:ok, pieces} = Agent.start_link(fn -> [] end)
-    {:ok, sent, tail} = Folder.pack(folder, &Agent.update(pieces, fn had -> [&1 | had] end))
-    bytes = IO.iodata_to_binary([Enum.reverse(Agent.get(pieces, & &1)), tail])
-    Agent.stop(pieces)
-    {sent, bytes}
+  # What the studio keeps of `album` while it is on its way: the files
+  # that arrived whole, and those still arriving.
+  defp kept(root) do
+    case File.ls(Path.join(root, ".album.moving")) do
+      {:ok, names} -> Enum.split_with(names, &(not String.ends_with?(&1, ".part")))
+      {:error, _none} -> {[], []}
+    end
   end
 
-  defp unpack(bytes, max \\ 64_000_000) do
-    into = Path.join(private_dir(), "into")
-    File.mkdir_p!(into)
+  # A move of four rolls of 1 MB, cut once the three small files and two
+  # of the rolls have arrived whole and some of the third roll is
+  # written. Gives the folder.
+  defp cut_mid_stream(%{laptop: laptop, link: link, root: root}) do
+    folder = album(4, @mb)
+    Link.mute_after(link, 2_500_000)
 
-    {:ok, left} =
-      Agent.start_link(fn -> for <<piece::binary-size(1_000) <- bytes>>, do: piece end)
+    cutter =
+      Task.async(fn ->
+        seen =
+          eventually(
+            fn ->
+              with {[_, _, _, _, _], [arriving]} <- kept(root),
+                   {:ok, %{size: size}} when size > 0 <-
+                     File.stat(Path.join([root, ".album.moving", arriving])),
+                   do: true,
+                   else: (_ -> false)
+            end,
+            @wait
+          )
 
-    rest =
-      binary_part(
-        bytes,
-        byte_size(bytes) - rem(byte_size(bytes), 1_000),
-        rem(byte_size(bytes), 1_000)
-      )
-
-    Agent.update(left, &(&1 ++ [rest]))
-
-    input = fn ->
-      Agent.get_and_update(left, fn
-        [] -> {:eof, []}
-        [piece | more] -> {{:ok, piece}, more}
+        Link.cut(link)
+        seen
       end)
-    end
 
-    {Folder.unpack(input, into, max), into}
+    assert Move.push(laptop, folder, "album") == {:error, :disconnected}
+    assert Task.await(cutter, @wait)
+
+    # Nothing is in place: only what the studio keeps to carry on from.
+    # The file that was half written is gone, and the whole ones stay.
+    assert eventually(fn -> match?({[_, _, _, _, _], []}, kept(root)) end, @wait)
+    assert File.ls!(root) == [".album.moving"]
+    wait_up(laptop, @wait)
+    folder
   end
 
   describe "a folder moves whole" do
     test "over TLS: the plan, one stream, the verdict; and the same name twice is refused" do
-      {laptop, _link, root} = pair()
-      folder = album(3_000_000)
+      %{laptop: laptop, root: root} = pair()
+      folder = album(3, @mb)
 
-      assert {:ok, sent} = Move.push(laptop, folder, "album")
-      assert %{files: 5, bytes: bytes} = sent
-      assert Folder.survey(folder) == %{files: 5, bytes: bytes}
+      assert {:ok, moved} = Move.push(laptop, folder, "album")
+      assert moved.bytes == Files.bytes(Files.list(folder))
+      assert moved.sent == moved.bytes
 
       assert tree(Path.join(root, "album")) == tree(folder)
       assert Enum.sort(File.ls!(root)) == [".moved", "album"]
       assert Bitwise.band(File.stat!(Path.join(root, "album/export.sh")).mode, 0o111) == 0o111
 
-      # What is there is asked for by its hash; and nothing is unpacked
-      # over a folder that is there.
-      assert Move.placed?(laptop, "album", sent.sha) == {:ok, true}
+      # What is there is asked for by its list's id; and nothing is
+      # unpacked over a folder that is there.
+      assert Move.placed?(laptop, "album", moved.id) == {:ok, true}
       assert Move.placed?(laptop, "album", :crypto.hash(:sha256, "another")) == {:ok, false}
       assert Move.push(laptop, folder, "album") == {:error, {:refused, :taken}}
       refute_received {:tether_stream, _, _}
     end
 
-    test "a part the studio has no room for is refused by the plan, and stopped without one" do
-      {laptop, _link, root} = pair(max_bytes: 100_000)
-      folder = album(300_000)
+    test "two files with the same bytes are sent once and arrive as two" do
+      %{laptop: laptop, root: root} = pair()
+      folder = album(1, 100_000)
+      File.cp!(Path.join(folder, "raw/2024/roll-1.bin"), Path.join(folder, "out/copy.bin"))
+
+      assert {:ok, moved} = Move.push(laptop, folder, "album")
+      assert moved.bytes - moved.sent == 100_000
+      assert tree(Path.join(root, "album")) == tree(folder)
+    end
+
+    test "what the studio has no room for, or can't make sense of, is refused before a byte is sent" do
+      %{laptop: laptop, root: root} = pair(max_bytes: 100_000)
+      folder = album(1, 300_000)
 
       assert Move.push(laptop, folder, "album") == {:error, {:refused, :too_big}}
-      assert Move.push(laptop, folder, "../album") == {:error, {:refused, :bad_name}}
+      assert Move.push(laptop, folder, "../album") == {:error, {:refused, :not_understood}}
 
       # A laptop that skips the plan and opens the stream anyway.
-      assert {:ok, stream} = Tether.Stream.open(laptop, {:move, "album"})
-      _ = Folder.pack(folder, &Tether.Stream.send(stream, &1))
-      assert_receive {:verdict, "album", {:not_placed, :too_big}}, 5_000
-      assert eventually(fn -> File.ls!(root) == [] end, @wait)
+      for {open, why} <- [
+            {{:move, "album", Files.list(folder)}, :too_big},
+            {{:move, ".hidden", []}, :not_understood},
+            {{:move, "album", [{:file, "../above", 0o644, 0, :crypto.hash(:sha256, "")}]},
+             :not_understood}
+          ] do
+        assert {:error, {:refused, ^why}} = Tether.Stream.open(laptop, open)
+      end
 
-      assert {:error, {:refused, :bad_name}} = Tether.Stream.open(laptop, {:move, ".hidden"})
+      assert File.ls!(root) == []
     end
-  end
-
-  # Waits until the studio has written some of the big file into its
-  # hidden folder, does `then` to the link, and gives what the studio's
-  # folder held at that moment.
-  defp once_half_written(root, then) do
-    Task.async(fn ->
-      written =
-        eventually(
-          fn ->
-            case Path.wildcard(Path.join(root, ".album.moving-*/raw/2024/roll.bin"),
-                   match_dot: true
-                 ) do
-              [half] -> File.stat!(half).size > 0 and File.ls!(root)
-              [] -> false
-            end
-          end,
-          @wait
-        )
-
-      then.()
-      written
-    end)
   end
 
   describe "the link is cut mid-stream" do
-    test "and is back soon: the stream carries on, and the folder arrives whole" do
-      {laptop, link, root} = pair()
-      folder = album(6_000_000)
+    test "nothing is placed; the move made again sends only what had not arrived", ctx do
+      ctx = Map.merge(ctx, pair())
+      folder = cut_mid_stream(ctx)
 
-      # Half of the pack crosses and no more. Once the studio has written
-      # some of it, the link is cut. The client dials again by itself.
-      before = Link.went_up(link)
-      Link.mute_after(link, 3_000_000)
-      cutter = once_half_written(root, fn -> Link.cut(link) end)
+      # Two rolls and the small files arrived whole. Two rolls are left.
+      before = Link.went_up(ctx.link)
+      assert {:ok, moved} = Move.push(ctx.laptop, folder, "album")
+      assert moved.sent == 2 * @mb
+      assert moved.bytes > 4 * @mb
+      assert Link.went_up(ctx.link) - before < 2_200_000
 
-      assert {:ok, sent} = Move.push(laptop, folder, "album", resume: 30_000)
-      assert [".album.moving-" <> _] = Task.await(cutter, @wait)
-
-      assert tree(Path.join(root, "album")) == tree(folder)
-      assert Enum.sort(File.ls!(root)) == [".moved", "album"]
-      assert Move.placed?(laptop, "album", sent.sha) == {:ok, true}
-
-      # It carried on and did not start again: a second start would have
-      # put the first half through the link twice, 9 MB and more.
-      assert Link.went_up(link) - before < 7_500_000
-      refute_received {:tether_stream, _, _}
+      assert tree(Path.join(ctx.root, "album")) == tree(folder)
+      assert Enum.sort(File.ls!(ctx.root)) == [".moved", "album"]
+      assert Move.placed?(ctx.laptop, "album", moved.id) == {:ok, true}
     end
 
-    test "and stays away longer than the stream waits: the laptop is told, and nothing is placed" do
-      {laptop, link, root} = pair()
-      folder = album(4_000_000)
+    test "a file changed on the laptop meanwhile is sent again, and the folder is the one listed now",
+         ctx do
+      ctx = Map.merge(ctx, pair())
+      folder = cut_mid_stream(ctx)
 
-      Link.mute_after(link, 1_500_000)
-      cutter = once_half_written(root, fn -> Link.down(link) end)
+      # One that had arrived whole is changed, and the notes grow.
+      File.write!(Path.join(folder, "raw/2024/roll-1.bin"), :crypto.strong_rand_bytes(@mb))
+      File.write!(Path.join(folder, "notes.txt"), "Crop the fourth one too.\n", [:append])
+      notes = File.stat!(Path.join(folder, "notes.txt")).size
 
-      assert Move.push(laptop, folder, "album", resume: 300) == {:error, :disconnected}
-      assert [".album.moving-" <> _] = Task.await(cutter, @wait)
+      # The roll that arrived and did not change is the only one not sent.
+      assert {:ok, moved} = Move.push(ctx.laptop, folder, "album")
+      assert moved.sent == 3 * @mb + notes
 
-      # Not the folder, not half of it, not the hidden folder it was
-      # being written into.
-      assert eventually(fn -> File.ls!(root) == [] end, @wait)
-
-      # The same move, made again once the link is back, arrives whole.
-      Link.up(link)
-      wait_up(laptop, @wait)
-      assert {:ok, _sent} = Move.push(laptop, folder, "album")
-      assert tree(Path.join(root, "album")) == tree(folder)
-    end
-
-    test "on a stream that does not wait: told at once, nothing placed, and made again" do
-      {laptop, link, root} = pair()
-      folder = album(4_000_000)
-
-      Link.mute_after(link, 1_500_000)
-      cutter = once_half_written(root, fn -> Link.cut(link) end)
-
-      assert Move.push(laptop, folder, "album", resume: 0) == {:error, :disconnected}
-      assert [".album.moving-" <> _] = Task.await(cutter, @wait)
-      assert eventually(fn -> File.ls!(root) == [] end, @wait)
-
-      wait_up(laptop, @wait)
-      assert {:ok, _sent} = Move.push(laptop, folder, "album", resume: 0)
-      assert tree(Path.join(root, "album")) == tree(folder)
+      assert tree(Path.join(ctx.root, "album")) == tree(folder)
+      assert Enum.sort(File.ls!(ctx.root)) == [".moved", "album"]
     end
   end
 
   describe "the link is cut after the last byte, before the verdict" do
     # The studio hears the laptop and the laptop no longer hears the
-    # studio: the pack arrives and is placed, the verdict is lost, and
-    # then the link goes.
+    # studio: the files arrive and the folder is placed, the verdict is
+    # lost, and then the link goes.
     #
-    # The pack is small, 8 KB: bulk bytes are let out a little at a time
+    # The folder is small, 9 KB: bulk bytes are let out a little at a time
     # as the other side's pongs come back (streams.md, decision 4), and a
     # connection's first 16 KB need none.
-    defp lose_the_verdict(link, root) do
-      Link.deaf_after(link, 3_000)
+    test "unknown, until the studio is asked" do
+      %{laptop: laptop, link: link, root: root} = pair()
+      folder = album(1, 8_000)
+      Link.deaf_after(link, 4_000)
 
-      Task.async(fn ->
-        placed = eventually(fn -> File.dir?(Path.join(root, "album")) end, @wait)
-        Link.cut(link)
-        placed
-      end)
-    end
+      cutter =
+        Task.async(fn ->
+          placed = eventually(fn -> File.dir?(Path.join(root, "album")) end, @wait)
+          Link.cut(link)
+          placed
+        end)
 
-    test "a stream that waits carries on to its end, and the laptop asks by itself" do
-      {laptop, link, root} = pair()
-      folder = album(8_000)
-      cutter = lose_the_verdict(link, root)
-
-      assert {:ok, sent} = Move.push(laptop, folder, "album")
-      assert Task.await(cutter, @wait)
-      assert Move.placed?(laptop, "album", sent.sha) == {:ok, true}
-      assert tree(Path.join(root, "album")) == tree(folder)
-    end
-
-    test "a stream that does not wait: unknown, until the studio is asked" do
-      {laptop, link, root} = pair()
-      folder = album(8_000)
-      cutter = lose_the_verdict(link, root)
-
-      assert {:error, {:unknown, sha}} = Move.push(laptop, folder, "album", resume: 0)
+      assert {:error, {:unknown, id}} = Move.push(laptop, folder, "album")
       assert Task.await(cutter, @wait)
 
       wait_up(laptop, @wait)
-      assert Move.placed?(laptop, "album", sha) == {:ok, true}
+      assert Move.placed?(laptop, "album", id) == {:ok, true}
       assert tree(Path.join(root, "album")) == tree(folder)
     end
   end
 
   describe "a move is stopped" do
-    test "a cancel resets the stream: the studio lets go and says so" do
-      {laptop, _link, root} = pair()
-      folder = album(2_000_000)
+    test "a cancel resets the stream: the studio keeps nothing, and its handler is long gone",
+         ctx do
+      ctx = Map.merge(ctx, pair())
+      folder = cut_mid_stream(ctx)
 
       # Waiting for the mover when its first bytes are ready to go.
       Move.cancel(self(), "album")
-      assert Move.push(laptop, folder, "album") == {:error, :cancelled}
+      assert Move.push(ctx.laptop, folder, "album") == {:error, :cancelled}
 
-      assert eventually(fn -> File.ls!(root) == [] end, @wait)
+      # Not what had arrived before the cut either.
+      assert eventually(fn -> File.ls!(ctx.root) == [] end, @wait)
       refute_received {:verdict, "album", _}
 
-      # What the studio makes of a reset, seen without `push/4` in between.
-      assert {:ok, stream} = Tether.Stream.open(laptop, {:move, "album"})
-      :ok = Tether.Stream.reset(stream, :cancelled)
-      assert_receive {:verdict, "album", {:not_placed, :cancelled}}, 5_000
-      assert eventually(fn -> File.ls!(root) == [] end, @wait)
+      # The handler gave the stream away and returned, so no handler was
+      # running when the reset came, and none holds a stream's place.
+      [{_id, peer}] = Listening.peers(ctx.studio)
+      assert {:ok, %{streams: 0, streams_ending: 0}} = Tether.info(peer)
 
       # The connection is as good as before.
-      assert {:ok, _sent} = Move.push(laptop, folder, "album")
+      assert {:ok, moved} = Move.push(ctx.laptop, folder, "album")
+      assert moved.sent == moved.bytes
     end
 
-    test "what a stopped program left behind is swept before the listener starts" do
-      root = private_dir()
-      File.mkdir_p!(Path.join(root, ".album.moving-0123456789ab/raw"))
-      File.mkdir_p!(Path.join(root, ".moved"))
-      File.mkdir_p!(Path.join(root, "album"))
+    test "what the studio makes of a reset, of bytes that are not what was listed, and of a short stream" do
+      %{laptop: laptop, root: root} = pair()
+      sha = :crypto.hash(:sha256, "pictures")
+      list = [{:file, "one", 0o644, 8, sha}]
+      open = fn -> Tether.Stream.open(laptop, {:move, "album", list}) end
 
-      assert Move.Studio.sweep(root) == :ok
+      assert {:ok, stream} = open.()
+      :ok = Tether.Stream.reset(stream, :cancelled)
+      assert_receive {:verdict, "album", {:not_placed, :cancelled}}, @wait
+
+      for {bytes, why} <- [
+            {[sha, "pictured"], :not_what_was_listed},
+            {[:crypto.hash(:sha256, "another"), "pictures"], :not_listed},
+            {[sha, "pict"], :cut_short},
+            {[], :incomplete}
+          ] do
+        assert {:ok, stream} = open.()
+        :ok = Tether.Stream.send(stream, bytes)
+        :ok = Tether.Stream.close(stream)
+        assert_receive {:verdict, "album", {:not_placed, ^why}}, @wait
+      end
+
+      # None of it is kept as a file that arrived whole, and nothing is placed.
+      assert eventually(fn -> kept(root) == {[], []} end, @wait)
+      refute File.exists?(Path.join(root, "album"))
+
+      assert {:ok, stream} = open.()
+      :ok = Tether.Stream.send(stream, [sha, "pictures"])
+      :ok = Tether.Stream.close(stream)
+      assert_receive {:verdict, "album", {:placed, id}}, @wait
+      assert id == Files.id(list)
+      assert File.read!(Path.join(root, "album/one")) == "pictures"
+    end
+
+    test "the hidden folders of moves nobody carried on are swept by age" do
+      root = private_dir()
+
+      for name <- [".album.moving", ".album.placing-0123456789ab", ".moved", "album"],
+          do: File.mkdir_p!(Path.join(root, name))
+
+      assert Move.Studio.sweep(root, 3_600) == :ok
+      assert length(File.ls!(root)) == 4
+
+      assert Move.Studio.sweep(root, -1) == :ok
       assert Enum.sort(File.ls!(root)) == [".moved", "album"]
     end
   end
 
-  describe "a pack, without a connection" do
-    test "unpacks to the folder it was made from" do
-      folder = album(100_000)
-      {sent, bytes} = packed(folder)
-
-      assert {{:ok, ^sent}, into} = unpack(bytes)
-      assert tree(into) == tree(folder)
-    end
-
-    test "is not taken for whole when it is cut short, changed, too big or followed by more" do
-      {_sent, bytes} = packed(album(100_000))
-
-      assert {{:error, :cut_short}, _} = unpack(binary_part(bytes, 0, byte_size(bytes) - 40))
-      assert {{:error, :cut_short}, _} = unpack(binary_part(bytes, 0, 50_000))
-      assert {{:error, :too_big}, _} = unpack(bytes, 50_000)
-      assert {{:error, :not_a_pack}, _} = unpack(bytes <> "more")
-      assert {{:error, :not_a_pack}, _} = unpack("FOLDER1\nnot deflated")
-
-      # One byte of a file's, changed on the way: where zlib does not
-      # notice, the hash at the end does.
-      <<before::binary-size(60_000), byte, rest::binary>> = bytes
-
-      assert {{:error, why}, _} = unpack(<<before::binary, Bitwise.bxor(byte, 1), rest::binary>>)
-      assert why in [:not_a_pack, :not_what_was_sent]
+  describe "a list from the other side" do
+    test "is what a folder's own list is" do
+      assert Files.ok?(Files.list(album(1, 10)))
+      assert Files.ok?([])
     end
 
     test "is refused a name that leaves the folder, comes twice, or goes through a link" do
       sha = :crypto.hash(:sha256, "")
-      pack = fn entries -> :zlib.compress([Pack.magic(), entries, Pack.finish(0, 0, sha)]) end
+      file = &{:file, &1, 0o644, 0, sha}
 
-      for {entries, why} <- [
-            {Pack.file("../above", 0o644, 0), :bad_name},
-            {Pack.file("/tmp/above", 0o644, 0), :bad_name},
-            {Pack.dir("a/.."), :bad_name},
-            {Pack.file("unmade/inside", 0o644, 0), :bad_name},
-            {[Pack.link("out", "/tmp"), Pack.file("out/above", 0o644, 0)], :bad_name},
-            {[Pack.file("twice", 0o644, 0), Pack.file("twice", 0o644, 0)], :not_a_pack},
-            {[Pack.dir("twice"), Pack.dir("twice")], :not_a_pack}
+      for bad <- [
+            [file.("../above")],
+            [file.("/tmp/above")],
+            [{:dir, "a/.."}],
+            [file.("unmade/inside")],
+            [{:link, "out", "/tmp"}, file.("out/above")],
+            [file.("out"), file.("out/inside")],
+            [file.("twice"), file.("twice")],
+            [{:dir, "twice"}, {:link, "twice", "x"}],
+            [{:file, "short", 0o644, 0, "not a hash"}],
+            [{:file, "less", 0o644, -1, sha}],
+            [{:link, "nowhere", ""}],
+            [{:socket, "s"}],
+            [:nonsense],
+            %{not: "a list"}
           ] do
-        assert {{:error, ^why}, _into} = unpack(pack.(entries))
+        refute Files.ok?(bad), inspect(bad)
       end
+    end
 
-      # The end has to say what came: these are whole, and their counts are wrong.
-      assert {{:error, :not_what_was_sent}, _} = unpack(pack.(Pack.file("one", 0o644, 0)))
-      assert {{:error, :not_a_pack}, _} = unpack(:zlib.compress(Pack.finish(0, 0, sha)))
+    test "has one id for the same folder, and another when anything in it differs" do
+      folder = album(1, 10)
+      list = Files.list(folder)
+      assert Files.id(list) == Files.id(Files.list(folder))
+
+      File.chmod!(Path.join(folder, "notes.txt"), 0o600)
+      refute Files.id(Files.list(folder)) == Files.id(list)
     end
   end
 end

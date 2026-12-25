@@ -5,112 +5,34 @@
 #
 # A laptop dials a studio's machine. Three things cross:
 #
-#   a call     {:plan, part, files, bytes}      may this come, and is there room?
-#   a stream   {:move, part}                    the folder, packed; it waits
-#                                               out a short cut and carries on
-#   a cast     {:verdict, part, verdict}        placed, or not and why
+#   a call     {:plan, part, list}          may this come, and what of it
+#                                           is there already?
+#   a stream   {:move, part, list}          the files the studio lacks
+#   a cast     {:verdict, part, verdict}    placed, or not and why
 #
-# and a second call, {:placed?, part, sha}, for the one moment the laptop
-# cannot know.
+# and a second call, {:placed?, part, id}, for the one moment the laptop
+# cannot know. A stream ends with its connection. The move carries on
+# because the studio keeps every file that arrived whole, and says so.
 
-defmodule Move.Pack do
+defmodule Move.Files do
   @moduledoc """
-  A pack as bytes: a folder's entries one after another, with what it
-  held and a hash of all of it at the end. Nothing here touches a disk or
-  a connection.
+  The list of what a folder holds: what the laptop says it will send, and
+  what the studio holds it to. Plain data, in the order a folder is
+  walked, a folder before what is in it:
 
-      "FOLDER1\\n"
-      1  a folder   name
-      2  a file     mode::32, size::64, name, then `size` bytes
-      3  a link     name, target
-      0  the end    files::64, bytes::64, sha::32 bytes
+      {:dir, name}
+      {:file, name, mode, size, sha}     sha: the SHA-256 of its bytes
+      {:link, name, target}
 
-  A name or a target is `length::16` and that many bytes. Names are
-  relative to the folder packed, with `/` between parts, and a folder
-  comes before what is in it. The end counts the files and links, and the
-  bytes of the files; `sha` is the SHA-256 of every byte before the end.
+  Names are relative to the folder, with `/` between parts. Not kept:
+  times, owners, a folder's own mode, and anything that is not one of
+  those three (a socket, a device), which is left out.
   """
 
-  @magic "FOLDER1\n"
-  # More than any entry without its file's bytes can be.
-  @most 2 * 65_535 + 16
+  @doc "The list of `folder`. Reads every file once, for its hash. Links are not followed."
+  def list(folder), do: folder |> walk("") |> Enum.reverse()
 
-  def magic, do: @magic
-  def dir(name), do: [1, str(name)]
-  def file(name, mode, size), do: [<<2, mode::32, size::64>>, str(name)]
-  def link(name, target), do: [3, str(name), str(target)]
-  def finish(files, bytes, sha), do: <<0, files::64, bytes::64, sha::binary-size(32)>>
-
-  defp str(s), do: [<<byte_size(s)::16>>, s]
-
-  @doc """
-  The next entry in `buffer`: `{entry, rest}`, `:more` when it holds less
-  than one, or `:bad`. A file's bytes are not part of its entry: they
-  follow it.
-  """
-  def next(<<@magic::binary, rest::binary>>), do: {:magic, rest}
-  def next(<<?F, _::binary>> = buffer) when byte_size(buffer) >= 8, do: :bad
-  def next(<<1, n::16, name::binary-size(n), rest::binary>>), do: {{:dir, name}, rest}
-
-  def next(<<2, mode::32, size::64, n::16, name::binary-size(n), rest::binary>>),
-    do: {{:file, name, mode, size}, rest}
-
-  def next(<<3, n::16, name::binary-size(n), t::16, target::binary-size(t), rest::binary>>),
-    do: {{:link, name, target}, rest}
-
-  def next(<<0, files::64, bytes::64, sha::binary-size(32), rest::binary>>),
-    do: {{:finish, files, bytes, sha}, rest}
-
-  def next(<<tag, _::binary>>) when tag not in [0, 1, 2, 3, ?F], do: :bad
-  def next(buffer) when byte_size(buffer) > @most, do: :bad
-  def next(_buffer), do: :more
-
-  @doc """
-  Whether `name` may be written under the folder a pack is unpacked into:
-  relative, and no part of it empty, `.` or `..`.
-  """
-  def name?(name) do
-    String.valid?(name) and byte_size(name) in 1..4_096 and not String.contains?(name, <<0>>) and
-      Enum.all?(String.split(name, "/"), &(&1 not in ["", ".", ".."] and byte_size(&1) <= 255))
-  end
-
-  @doc "Whether `part` may name a folder moved: one name, not a path, not hidden."
-  def part?(part) do
-    is_binary(part) and name?(part) and not String.contains?(part, "/") and
-      not String.starts_with?(part, ".")
-  end
-end
-
-defmodule Move.Folder do
-  @moduledoc """
-  A folder on a disk: counted (`survey/1`), packed into bytes handed to a
-  function (`pack/2`), and unpacked from bytes asked of one (`unpack/3`).
-  Nothing here knows of Tether: the functions are the stream's `send/3`
-  and `recv/2` in a move, and a list in a test.
-
-  Kept: folders, files with their bytes and mode, links as links. Not
-  kept: times, owners, a folder's own mode, and anything that is not one
-  of those three (a socket, a device), which is left out.
-  """
-
-  alias Move.Pack
-
-  @chunk 65_536
-
-  @doc "How many files and links `folder` holds and the files' bytes. Reads no file."
-  def survey(folder) do
-    walk(folder, %{files: 0, bytes: 0}, fn
-      {:dir, _name, _path, _stat}, acc -> acc
-      {:file, _name, _path, stat}, acc -> %{files: acc.files + 1, bytes: acc.bytes + stat.size}
-      {:link, _name, _path, _stat}, acc -> %{acc | files: acc.files + 1}
-    end)
-  end
-
-  # Every folder, file and link under `folder`, a folder before what is
-  # in it, in the order of their names. Links are never followed.
-  defp walk(folder, acc, fun), do: children(folder, "", acc, fun)
-
-  defp children(dir, rel, acc, fun) do
+  defp walk(dir, rel, acc \\ []) do
     dir
     |> File.ls!()
     |> Enum.sort()
@@ -118,256 +40,87 @@ defmodule Move.Folder do
       path = Path.join(dir, child)
       name = if rel == "", do: child, else: rel <> "/" <> child
 
-      case File.lstat!(path, time: :posix) do
-        %{type: :directory} = stat ->
-          children(path, name, fun.({:dir, name, path, stat}, acc), fun)
-
-        %{type: :regular} = stat ->
-          fun.({:file, name, path, stat}, acc)
-
-        %{type: :symlink} = stat ->
-          fun.({:link, name, path, stat}, acc)
-
-        _other ->
-          acc
+      case File.lstat!(path) do
+        %{type: :directory} -> walk(path, name, [{:dir, name} | acc])
+        %{type: :regular} = stat -> [{:file, name, stat.mode, stat.size, sha(path)} | acc]
+        %{type: :symlink} -> [{:link, name, File.read_link!(path)} | acc]
+        _other -> acc
       end
     end)
   end
 
-  @doc """
-  Packs `folder`, handing the compressed bytes to `out` as they are made:
-  `out.(iodata)` is `:ok`, or `{:error, why}` to stop.
-
-  `{:ok, sent, tail}` once everything but the end has been handed over:
-  `sent` is the files, bytes and hash, and `tail` the last bytes, which
-  hold them. Until `tail` goes too, whoever unpacks has nothing it can
-  take for a whole folder. `{:error, why}` if `out` said so, or
-  `{:error, {:changed, name}}` for a file that changed while it was read.
-  """
-  def pack(folder, out) do
-    z = :zlib.open()
-    :ok = :zlib.deflateInit(z, 1)
-    s = %{z: z, out: out, sha: :crypto.hash_init(:sha256), files: 0, bytes: 0}
-
-    try do
-      s = walk(folder, emit(s, Pack.magic()), &entry/2)
-      sha = :crypto.hash_final(s.sha)
-      tail = :zlib.deflate(z, Pack.finish(s.files, s.bytes, sha), :finish)
-      {:ok, %{files: s.files, bytes: s.bytes, sha: sha}, tail}
-    catch
-      {:stop, why} -> {:error, why}
-    after
-      :zlib.close(z)
-    end
+  defp sha(path) do
+    path
+    |> File.stream!(65_536)
+    |> Enum.reduce(:crypto.hash_init(:sha256), &:crypto.hash_update(&2, &1))
+    |> :crypto.hash_final()
   end
 
-  defp entry({:dir, name, _path, _stat}, s), do: emit(s, Pack.dir(name))
-
-  defp entry({:link, name, path, _stat}, s),
-    do: %{emit(s, Pack.link(name, File.read_link!(path))) | files: s.files + 1}
-
-  defp entry({:file, name, path, stat}, s) do
-    s = emit(s, Pack.file(name, stat.mode, stat.size))
-    s = File.open!(path, [:read, :raw, :binary], &copy(s, &1, stat.size, name))
-
-    # The same size and time as before it was read, or the copy is of
-    # nothing that ever was.
-    case File.lstat!(path, time: :posix) do
-      %{size: size, mtime: mtime} when size == stat.size and mtime == stat.mtime ->
-        %{s | files: s.files + 1, bytes: s.bytes + size}
-
-      _changed ->
-        throw({:stop, {:changed, name}})
-    end
+  @doc "One hash for the whole list: the same list gives the same one on either side."
+  def id(list) do
+    :crypto.hash(
+      :sha256,
+      Enum.map(list, fn
+        {:dir, name} -> [?d, name, 0]
+        {:file, name, mode, size, sha} -> [?f, name, 0, <<mode::32, size::64>>, sha]
+        {:link, name, target} -> [?l, name, 0, target, 0]
+      end)
+    )
   end
 
-  defp copy(s, _io, 0, _name), do: s
+  @doc "The files of `list` whose bytes are to be had: one for each hash."
+  def files(list), do: Enum.uniq_by(for({:file, _, _, _, _} = f <- list, do: f), &elem(&1, 4))
 
-  defp copy(s, io, left, name) do
-    case :file.read(io, min(left, @chunk)) do
-      {:ok, bytes} -> copy(emit(s, bytes), io, left - byte_size(bytes), name)
-      _short -> throw({:stop, {:changed, name}})
-    end
-  end
-
-  # Into the hash as it is, and to `out` compressed. zlib keeps small
-  # pieces until it has something worth handing over.
-  defp emit(s, data) do
-    packed = :zlib.deflate(s.z, data)
-
-    if IO.iodata_length(packed) > 0 do
-      case s.out.(packed) do
-        :ok -> :ok
-        {:error, why} -> throw({:stop, why})
-      end
-    end
-
-    %{s | sha: :crypto.hash_update(s.sha, data)}
-  end
+  @doc "The bytes of the files of `list`."
+  def bytes(list), do: Enum.sum(for {:file, _name, _mode, size, _sha} <- list, do: size)
 
   @doc """
-  Unpacks into the empty folder `into` what `input` gives:
-  `input.()` is `{:ok, bytes}`, `:eof` or `{:error, why}`, as
-  `Tether.Stream.recv/2` is. At most `max` bytes of files are written.
-
-  `{:ok, got}` (the files, bytes and hash) only when the whole pack came
-  and its end says what was counted and hashed here. Anything else is
-  `{:error, why}`, an atom, and `into` holds part of a folder: whoever
-  called removes it.
-
-  Nothing is trusted: a name that is absolute or has `..` in it, an entry
-  whose folder did not come before it (so nothing is ever written through
-  a link), a name that comes twice, bytes that are no pack, more than
-  `max`, bytes after the end.
+  Whether a list from the other side may be unpacked here. Every name is
+  relative, with no part empty, `.` or `..`, and comes once; and every
+  entry's folder came before it as a folder, so nothing is ever written
+  through a link.
   """
-  def unpack(input, into, max) do
-    z = :zlib.open()
-    :ok = :zlib.inflateInit(z, 15, :error)
+  def ok?(list) when is_list(list) do
+    seen =
+      Enum.reduce_while(list, {MapSet.new(), MapSet.new(["."])}, fn entry, {names, dirs} ->
+        name = if is_tuple(entry) and tuple_size(entry) > 1, do: elem(entry, 1)
 
-    s = %{
-      z: z,
-      into: into,
-      max: max,
-      sha: :crypto.hash_init(:sha256),
-      buf: "",
-      started: false,
-      file: nil,
-      dirs: MapSet.new(["."]),
-      files: 0,
-      bytes: 0,
-      done: nil
-    }
+        if entry?(entry) and name?(name) and name not in names and Path.dirname(name) in dirs do
+          dirs = if elem(entry, 0) == :dir, do: MapSet.put(dirs, name), else: dirs
+          {:cont, {MapSet.put(names, name), dirs}}
+        else
+          {:halt, :bad}
+        end
+      end)
 
-    try do
-      read(s, input)
-    catch
-      {:stop, why} -> {:error, why}
-    after
-      :zlib.close(z)
-    end
+    seen != :bad
   end
 
-  defp read(s, input) do
-    case input.() do
-      {:ok, bytes} -> s |> inflate(bytes) |> read(input)
-      :eof when s.done != nil -> {:ok, s.done}
-      :eof -> stop(s, :cut_short)
-      {:error, {:reset, why}} when is_atom(why) -> stop(s, why)
-      {:error, why} when is_atom(why) -> stop(s, why)
-      {:error, _why} -> stop(s, :reset)
-    end
+  def ok?(_list), do: false
+
+  defp entry?({:dir, _name}), do: true
+  defp entry?({:link, _name, target}), do: text?(target)
+
+  defp entry?({:file, _name, mode, size, sha}),
+    do:
+      is_integer(mode) and is_integer(size) and size >= 0 and is_binary(sha) and
+        byte_size(sha) == 32
+
+  defp entry?(_other), do: false
+
+  defp name?(name) do
+    text?(name) and
+      Enum.all?(String.split(name, "/"), &(&1 not in ["", ".", ".."] and byte_size(&1) <= 255))
   end
 
-  # A little at a time: a few bytes can inflate to a great many, and
-  # `safeInflate` hands them over in pieces instead of all at once.
-  defp inflate(s, bytes) do
-    case inflate_some(s, bytes) do
-      {:continue, out} -> s |> feed(IO.iodata_to_binary(out)) |> inflate([])
-      {:finished, out} -> feed(s, IO.iodata_to_binary(out))
-    end
+  defp text?(text) do
+    is_binary(text) and String.valid?(text) and byte_size(text) in 1..4_096 and
+      not String.contains?(text, <<0>>)
   end
 
-  # zlib says what is no deflate stream by raising.
-  defp inflate_some(s, bytes) do
-    :zlib.safeInflate(s.z, bytes)
-  rescue
-    ErlangError -> stop(s, :not_a_pack)
-  end
-
-  defp feed(s, ""), do: s
-  defp feed(%{done: done} = s, _bytes) when done != nil, do: stop(s, :not_a_pack)
-
-  # In a file: its bytes, to the disk and into the hash.
-  defp feed(%{file: {io, left, path, mode}} = s, bytes) do
-    take = min(left, byte_size(bytes))
-    {mine, rest} = :erlang.split_binary(bytes, take)
-    if :file.write(io, mine) != :ok, do: stop(s, :disk)
-    s = %{s | sha: :crypto.hash_update(s.sha, mine)}
-
-    if left == take do
-      :ok = File.close(io)
-      :ok = File.chmod(path, Bitwise.band(mode, 0o777))
-      feed(%{s | file: nil}, rest)
-    else
-      feed(%{s | file: {io, left - take, path, mode}}, rest)
-    end
-  end
-
-  # Between files: the next entry, once all of it is here.
-  defp feed(s, bytes) do
-    buffer = s.buf <> bytes
-
-    case Pack.next(buffer) do
-      :more ->
-        %{s | buf: buffer}
-
-      :bad ->
-        stop(s, :not_a_pack)
-
-      {{:finish, _files, _bytes, _sha}, _rest} when not s.started ->
-        stop(s, :not_a_pack)
-
-      {{:finish, files, bytes, sha}, rest} ->
-        if {files, bytes, sha} == {s.files, s.bytes, :crypto.hash_final(s.sha)},
-          do: feed(%{s | buf: "", done: %{files: files, bytes: bytes, sha: sha}}, rest),
-          else: stop(s, :not_what_was_sent)
-
-      {entry, rest} ->
-        used = binary_part(buffer, 0, byte_size(buffer) - byte_size(rest))
-        s = %{s | buf: "", sha: :crypto.hash_update(s.sha, used)}
-        s |> make(entry) |> feed(rest)
-    end
-  end
-
-  defp make(%{started: false} = s, :magic), do: %{s | started: true}
-  defp make(%{started: false} = s, _entry), do: stop(s, :not_a_pack)
-  defp make(s, :magic), do: stop(s, :not_a_pack)
-
-  defp make(s, {:dir, name}) do
-    if File.mkdir(path!(s, name)) != :ok, do: stop(s, :not_a_pack)
-    %{s | dirs: MapSet.put(s.dirs, name)}
-  end
-
-  defp make(s, {:file, name, mode, size}) do
-    path = path!(s, name)
-    if s.bytes + size > s.max, do: stop(s, :too_big)
-
-    case File.open(path, [:write, :raw, :binary, :exclusive]) do
-      {:ok, io} ->
-        empty_file(%{s | file: {io, size, path, mode}, files: s.files + 1, bytes: s.bytes + size})
-
-      {:error, _why} ->
-        stop(s, :not_a_pack)
-    end
-  end
-
-  defp make(s, {:link, name, target}) do
-    if File.ln_s(target, path!(s, name)) != :ok, do: stop(s, :not_a_pack)
-    %{s | files: s.files + 1}
-  end
-
-  # A file of no bytes has none to wait for.
-  defp empty_file(%{file: {io, 0, path, mode}} = s) do
-    :ok = File.close(io)
-    :ok = File.chmod(path, Bitwise.band(mode, 0o777))
-    %{s | file: nil}
-  end
-
-  defp empty_file(s), do: s
-
-  # Where `name` goes: a good name, in a folder this pack made.
-  defp path!(s, name) do
-    if Pack.name?(name) and MapSet.member?(s.dirs, Path.dirname(name)),
-      do: Path.join(s.into, name),
-      else: stop(s, :bad_name)
-  end
-
-  defp stop(%{file: {io, _left, _path, _mode}}, why) do
-    File.close(io)
-    throw({:stop, why})
-  end
-
-  defp stop(_s, why), do: throw({:stop, why})
+  @doc "Whether `part` may name a folder moved: one name, not a path, not hidden."
+  def part?(part),
+    do: name?(part) and not String.contains?(part, "/") and not String.starts_with?(part, ".")
 end
 
 defmodule Move.Studio do
@@ -377,61 +130,77 @@ defmodule Move.Studio do
 
     * `:root`, the folder parts are placed in;
     * `:max_bytes`, the most one part may hold;
-    * `:unpacks`, a `Task.Supervisor` of the application's own;
-    * `:listener`, the listener's name, to reach a laptop by its id.
+    * `:unpacks`, a `Task.Supervisor` of the application's own.
 
-  A part is unpacked into a hidden folder beside where it goes, on the
-  same disk, and renamed into place only when all of it came and its end
-  says what arrived. Anything else removes the hidden folder and leaves
-  `:root` as it was.
+  Beside where `album` is to go it keeps two hidden folders:
+
+      .album.moving/           every file that arrived whole, named by its hash
+      .album.placing-3f9c…/    the folder, built from those once all are there
+
+  A file is written under another name and given its hash's only when its
+  bytes hash to it, so what is in `.album.moving` is whole, across cuts
+  and restarts. The folder is built and renamed into place only when
+  every file of the list is there. Until then `:root` holds no `album`.
   """
   @behaviour Tether.Handler
 
-  alias Move.{Folder, Pack}
+  import Bitwise, only: [band: 2]
+
+  alias Move.Files
   alias Tether.Stream
 
-  # How long a pack may say nothing before it is given up: longer than a
-  # stream waits for its connection to be made again (`stream_resume_ms:`,
-  # 60 seconds), or a pause would be taken for a sender that stopped.
-  @quiet 90_000
+  # How long a sender may say nothing before it is given up.
+  @quiet 30_000
 
   @impl true
-  def handle_call({:plan, part, files, bytes}, peer)
-      when is_binary(part) and is_integer(files) and files >= 0 and is_integer(bytes) and
-             bytes >= 0 do
-    cond do
-      not Pack.part?(part) -> {:no, :bad_name}
-      File.exists?(Path.join(peer.assigns.root, part)) -> {:no, :taken}
-      bytes > peer.assigns.max_bytes -> {:no, :too_big}
-      true -> :ready
-    end
-  end
+  def handle_call({:plan, part, list}, peer),
+    do: with(:ok <- may(part, list, peer), do: ready(part, list, peer))
 
-  # Whether the pack with this hash is the folder under this name: what a
-  # laptop asks when the link died before the verdict came.
-  def handle_call({:placed?, part, sha}, peer) when is_binary(part) and byte_size(sha) == 32 do
+  # Whether the folder of the list with this id is in place under this
+  # name: what a laptop asks when the link died before the verdict came.
+  def handle_call({:placed?, part, id}, peer) when is_binary(id) and byte_size(id) == 32 do
     root = peer.assigns.root
 
-    Pack.part?(part) and File.exists?(receipt(root, part, sha)) and
+    Files.part?(part) and File.exists?(receipt(root, part, id)) and
       File.dir?(Path.join(root, part))
   end
 
   @impl true
-  def handle_stream({:move, part}, peer) when is_binary(part) do
-    if Pack.part?(part),
-      do: {:accept, &hand_over(&1, part, peer)},
-      else: {:refuse, :bad_name}
+  def handle_stream({:move, part, list}, peer) do
+    case may(part, list, peer) do
+      :ok -> {:accept, &hand_over(&1, part, list, peer)}
+      {:no, why} -> {:refuse, why}
+    end
   end
 
-  # A handler's process is stopped the moment its connection ends, with
-  # no chance to tidy up. So the stream is given to a process of this
-  # application's own, which hears of the end as `{:error, :disconnected}`
-  # and removes what it wrote.
-  defp hand_over(stream, part, peer) do
+  # The same checks for the plan and the stream: a laptop may skip the plan.
+  defp may(part, list, %{assigns: %{root: root, max_bytes: max}}) do
+    cond do
+      not (Files.part?(part) and Files.ok?(list)) -> {:no, :not_understood}
+      File.exists?(Path.join(root, part)) -> {:no, :taken}
+      Files.bytes(list) > max -> {:no, :too_big}
+      true -> :ok
+    end
+  end
+
+  # The hashes of the list's files that are here already.
+  defp ready(part, list, peer) do
+    store = store(peer.assigns.root, part)
+
+    {:ready,
+     for({:file, _, _, _, sha} <- Files.files(list), File.regular?(blob(store, sha)), do: sha)}
+  end
+
+  # After a reset a handler has 5 seconds, and is then killed where no
+  # `after` runs; and it is stopped with its connection. So the handler
+  # does nothing but give the stream to a task of the application's own,
+  # which is not linked to it, and return. The task hears of a reset or a
+  # lost connection from `recv/2`, and tidies up for as long as it takes.
+  defp hand_over(stream, part, list, peer) do
     {:ok, pid} =
       Task.Supervisor.start_child(peer.assigns.unpacks, fn ->
         receive do
-          :yours -> take(stream, part, peer)
+          :yours -> take(stream, part, list, peer)
         after
           5_000 -> :never_given
         end
@@ -441,64 +210,174 @@ defmodule Move.Studio do
     send(pid, :yours)
   end
 
-  defp take(stream, part, peer) do
-    %{root: root, max_bytes: max} = peer.assigns
-    hidden = Path.join(root, ".#{part}.moving-#{random()}")
+  defp take(stream, part, list, peer) do
+    root = peer.assigns.root
+    store = store(root, part)
+    File.mkdir_p!(store)
+    need = for {:file, _name, _mode, size, sha} <- list, into: %{}, do: {sha, size}
 
     verdict =
-      try do
-        with :ok <- File.mkdir(hidden),
-             {:ok, got} <- Folder.unpack(fn -> Stream.recv(stream, @quiet) end, hidden, max),
-             :ok <- place(root, part, hidden, got.sha) do
-          {:placed, got.sha}
-        else
-          {:error, why} when is_atom(why) -> {:not_placed, why}
-        end
-      after
-        File.rm_rf(hidden)
+      with :ok <- fill(stream, store, need, ""),
+           :ok <- place(root, part, list) do
+        {:placed, Files.id(list)}
+      else
+        {:error, why} -> {:not_placed, why}
       end
 
-    # A sender still sending is stopped by the reset. The verdict goes to
-    # the laptop's connection as it is now, found by its id: the one the
-    # stream was opened on may be gone, and the stream carried on.
+    # What arrived whole is kept for the next try. A cancel says there
+    # will be none.
+    if verdict == {:not_placed, :cancelled}, do: File.rm_rf(store)
+
+    # A sender still sending is stopped. The cast is on the wire before
+    # this side's end of the stream, so a sender that reads `:eof` has it.
     with {:not_placed, why} <- verdict, do: Stream.reset(stream, why)
-    laptop = {:via, Tether.Listener, {peer.assigns.listener, peer.id}}
-    Tether.cast(laptop, {:verdict, part, verdict})
+    Tether.cast(peer.pid, {:verdict, part, verdict})
   end
 
-  # The receipt first, then one rename: a folder is never in place
-  # without its receipt, and a receipt without its folder says nothing.
-  defp place(root, part, hidden, sha) do
-    receipt = receipt(root, part, sha)
+  # The stream is files one after another: a file's hash, 32 bytes, then
+  # as many bytes as the list says it has.
+  defp fill(stream, store, need, buffer) do
+    case buffer do
+      <<sha::binary-size(32), rest::binary>> when is_map_key(need, sha) ->
+        file(stream, store, need, sha, rest)
 
-    with false <- File.exists?(Path.join(root, part)),
-         :ok <- File.mkdir_p(Path.dirname(receipt)),
-         :ok <- File.write(receipt, ""),
-         :ok <- File.rename(hidden, Path.join(root, part)) do
-      :ok
-    else
-      true ->
-        {:error, :taken}
+      <<_sha::binary-size(32), _rest::binary>> ->
+        {:error, :not_listed}
+
+      _less ->
+        case read(stream) do
+          {:ok, bytes} -> fill(stream, store, need, buffer <> bytes)
+          :eof when buffer == "" -> :ok
+          :eof -> {:error, :cut_short}
+          {:error, why} -> {:error, why}
+        end
+    end
+  end
+
+  defp file(stream, store, need, sha, rest) do
+    arriving = "#{blob(store, sha)}.#{random()}.part"
+    io = File.open!(arriving, [:write, :raw, :binary])
+    written = write(stream, io, need[sha], :crypto.hash_init(:sha256), rest)
+    File.close(io)
+
+    case written do
+      {:ok, ^sha, rest} ->
+        File.rename!(arriving, blob(store, sha))
+        fill(stream, store, need, rest)
+
+      {:ok, _another, _rest} ->
+        File.rm(arriving)
+        {:error, :not_what_was_listed}
 
       {:error, why} ->
-        File.rm(receipt)
+        File.rm(arriving)
         {:error, why}
     end
   end
 
-  defp receipt(root, part, sha),
-    do: Path.join([root, ".moved", part <> "." <> Base.encode16(sha, case: :lower)])
+  defp write(_stream, _io, 0, hash, rest), do: {:ok, :crypto.hash_final(hash), rest}
+
+  defp write(stream, io, left, hash, "") do
+    case read(stream) do
+      {:ok, bytes} -> write(stream, io, left, hash, bytes)
+      :eof -> {:error, :cut_short}
+      {:error, why} -> {:error, why}
+    end
+  end
+
+  defp write(stream, io, left, hash, bytes) do
+    {mine, rest} = :erlang.split_binary(bytes, min(left, byte_size(bytes)))
+
+    case :file.write(io, mine) do
+      :ok -> write(stream, io, left - byte_size(mine), :crypto.hash_update(hash, mine), rest)
+      {:error, _why} -> {:error, :disk}
+    end
+  end
+
+  # `recv/2`, with every way a stream ends badly as an atom to say on.
+  defp read(stream) do
+    case Stream.recv(stream, @quiet) do
+      {:error, {:reset, why}} when is_atom(why) -> {:error, why}
+      {:error, why} when is_atom(why) -> {:error, why}
+      {:error, _why} -> {:error, :reset}
+      bytes_or_eof -> bytes_or_eof
+    end
+  end
+
+  # Every file of the list is here, or nothing is built. The folder is
+  # built beside its place, a receipt is written, and one rename puts it
+  # there: a folder is never in place without its receipt, and a receipt
+  # without its folder says nothing.
+  defp place(root, part, list) do
+    store = store(root, part)
+    placing = Path.join(root, ".#{part}.placing-#{random()}")
+    receipt = receipt(root, part, Files.id(list))
+
+    try do
+      with true <- Enum.all?(Files.files(list), &File.regular?(blob(store, elem(&1, 4)))),
+           false <- File.exists?(Path.join(root, part)),
+           :ok <- File.mkdir(placing),
+           :ok <- build(list, store, placing),
+           :ok <- File.mkdir_p(Path.dirname(receipt)),
+           :ok <- File.write(receipt, ""),
+           :ok <- File.rename(placing, Path.join(root, part)) do
+        File.rm_rf(store)
+        :ok
+      else
+        false -> {:error, :incomplete}
+        true -> {:error, :taken}
+        {:error, why} -> {:error, why}
+      end
+    after
+      File.rm_rf(placing)
+    end
+  end
+
+  # In the list's order, so a folder is there before what is in it. A
+  # file's bytes are moved out of the store, or copied when another name
+  # further on has the same.
+  defp build([], _store, _placing), do: :ok
+
+  defp build([entry | rest], store, placing) do
+    made =
+      case entry do
+        {:dir, name} ->
+          File.mkdir(Path.join(placing, name))
+
+        {:link, name, target} ->
+          File.ln_s(target, Path.join(placing, name))
+
+        {:file, name, mode, _size, sha} ->
+          to = Path.join(placing, name)
+          again? = Enum.any?(rest, &match?({:file, _, _, _, ^sha}, &1))
+          put = if again?, do: &File.cp/2, else: &File.rename/2
+          with :ok <- put.(blob(store, sha), to), do: File.chmod(to, band(mode, 0o777))
+      end
+
+    with :ok <- made, do: build(rest, store, placing)
+  end
+
+  defp store(root, part), do: Path.join(root, ".#{part}.moving")
+  defp blob(store, sha), do: Path.join(store, Base.encode16(sha, case: :lower))
+
+  defp receipt(root, part, id),
+    do: Path.join([root, ".moved", part <> "." <> Base.encode16(id, case: :lower)])
 
   defp random, do: Base.encode16(:crypto.strong_rand_bytes(6), case: :lower)
 
   @doc """
-  Removes what an unpack left when the whole program stopped under it.
-  Call it before the listener starts, when no unpack can be running.
+  Removes the hidden folders of moves nobody carried on: those nothing
+  has arrived in for `seconds`. Call it when the studio starts, and now
+  and then.
   """
-  def sweep(root) do
-    for name <- File.ls!(root), name =~ ~r/\A\..+\.moving-[0-9a-f]{12}\z/ do
-      File.rm_rf!(Path.join(root, name))
-    end
+  def sweep(root, seconds) do
+    old = System.os_time(:second) - seconds
+
+    for name <- File.ls!(root),
+        name =~ ~r/\A\..+\.(moving|placing-[0-9a-f]{12})\z/,
+        path = Path.join(root, name),
+        File.stat!(path, time: :posix).mtime < old,
+        do: File.rm_rf!(path)
 
     :ok
   end
@@ -519,46 +398,44 @@ end
 
 defmodule Move do
   @moduledoc """
-  The laptop's side of a move: `push/4` plans it, packs the folder into a
-  stream, and waits for the verdict.
+  The laptop's side of a move: `push/4` lists the folder, asks what of it
+  the studio has, sends the rest in a stream, and waits for the verdict.
   """
 
-  alias Move.Folder
+  alias Move.Files
   alias Tether.Stream
 
   @doc """
   Moves `folder` to the other side of `peer`, to be placed as `part`.
   Call it from the process the handler's `assigns.mover` names.
 
-    * `{:ok, sent}`: it is in place, whole. `sent` is its files, bytes
-      and hash.
-    * `{:error, {:refused, why}}`: the plan was turned down (`:taken`,
-      `:too_big`, `:bad_name`). Nothing was sent.
-    * `{:error, :disconnected}`: the link went before the end of the pack
-      left, and stayed away longer than `resume:`. Nothing is in place.
-      Move it again.
+    * `{:ok, moved}`: it is in place, whole. `moved` is the list's `id`,
+      the folder's `bytes`, and how many of them were `sent` this time.
+    * `{:error, {:refused, why}}`: turned down (`:taken`, `:too_big`,
+      `:not_understood`). Nothing was sent.
+    * `{:error, :disconnected}`: the link went before the last file had
+      left. Nothing is in place. Call it again when the link is back:
+      the files that arrived are not sent again.
     * `{:error, {:not_placed, why}}`: the other side says it placed
       nothing, and why.
-    * `{:error, :cancelled}`, `{:error, {:changed, name}}`,
-      `{:error, :timeout}`: this side stopped it. Nothing is in place.
-    * `{:error, {:unknown, sha}}`: the whole pack left, no verdict came,
-      and the other side could not be asked. Ask with `placed?/3` before
-      moving it again.
+    * `{:error, :cancelled}`, `{:error, :changed}`, `{:error, :timeout}`:
+      this side stopped it. Nothing is in place.
+    * `{:error, {:unknown, id}}`: every file left and no verdict came.
+      Ask with `placed?/3` before moving it again.
 
-  `resume:` is how long the stream waits for a connection that ended to
-  be made again, and then carries on from the last byte the other side
-  took (60 seconds; 0 ends it with its connection). `timeout:` is how
-  long a send may wait for the other side to read, and how long the
-  verdict may take (60 seconds).
+  `timeout:` is how long a send may wait for the other side to read, and
+  how long the verdict may take (60 seconds).
   """
   def push(peer, folder, part, opts \\ []) do
     timeout = Keyword.get(opts, :timeout, 60_000)
-    resume = Keyword.get(opts, :resume, 60_000)
-    %{files: files, bytes: bytes} = Folder.survey(folder)
+    list = Files.list(folder)
 
-    with {:ok, :ready} <- Tether.call(peer, {:plan, part, files, bytes}),
-         {:ok, stream} <- Stream.open(peer, {:move, part}, resume: resume) do
-      result = carry(peer, stream, folder, part, timeout)
+    with {:ok, {:ready, have}} when is_list(have) <- Tether.call(peer, {:plan, part, list}),
+         {:ok, stream} <- Stream.open(peer, {:move, part, list}) do
+      have = MapSet.new(have)
+      rest = Enum.reject(Files.files(list), &(elem(&1, 4) in have))
+      moved = %{id: Files.id(list), bytes: Files.bytes(list), sent: Files.bytes(rest)}
+      result = carry(stream, folder, part, rest, moved, timeout)
       forget(stream)
       result
     else
@@ -571,20 +448,19 @@ defmodule Move do
   @doc "Stops the move of `part` that `mover` is making: its stream is reset."
   def cancel(mover, part), do: send(mover, {:cancel, part})
 
-  @doc "Whether the pack `sha` is in place as `part` on the other side."
-  def placed?(peer, part, sha) do
-    case Tether.call(peer, {:placed?, part, sha}) do
+  @doc "Whether the folder of the list `id` is in place as `part` on the other side."
+  def placed?(peer, part, id) do
+    case Tether.call(peer, {:placed?, part, id}) do
       {:ok, placed?} when is_boolean(placed?) -> {:ok, placed?}
       {:ok, _other} -> {:error, :unexpected_reply}
       {:error, why} -> {:error, why}
     end
   end
 
-  defp carry(peer, stream, folder, part, timeout) do
+  defp carry(stream, folder, part, rest, moved, timeout) do
     # Between two pieces, a look for a cancel. `send/3` waits while the
     # other side has a window unread, so this reads the disk no faster
-    # than the other side writes its own. It waits too while the
-    # connection is being made again, and then goes on.
+    # than the other side writes its own.
     out = fn bytes ->
       receive do
         {:cancel, ^part} -> {:error, :cancelled}
@@ -593,71 +469,77 @@ defmodule Move do
       end
     end
 
-    case Folder.pack(folder, out) do
-      {:ok, sent, tail} ->
-        finish(peer, stream, part, sent, tail, timeout)
+    sent =
+      Enum.reduce_while(rest, :ok, fn {:file, name, _mode, size, sha}, :ok ->
+        path = Path.join(folder, name)
 
-      # The end of the pack never left, so nothing can be in place.
+        with :ok <- out.(sha),
+             :ok <- File.open!(path, [:read, :raw, :binary], &copy(out, &1, size)) do
+          {:cont, :ok}
+        else
+          error -> {:halt, error}
+        end
+      end)
+
+    case sent do
+      # The other side builds the folder only once it reads the end of
+      # the stream. From `close/1` on, only its verdict says what it did.
+      :ok ->
+        unknown = {:error, {:unknown, moved.id}}
+
+        with :ok <- Stream.close(stream) do
+          case Stream.recv(stream, timeout) do
+            :eof -> verdict(part, moved) || unknown
+            {:error, {:reset, _why}} -> verdict(part, moved) || unknown
+            _other -> unknown
+          end
+        else
+          _error -> unknown
+        end
+
+      # The end never left, so nothing can be in place.
       {:error, :disconnected} ->
         {:error, :disconnected}
 
       # The other side stopped it, and says why.
       {:error, {:reset, why}} ->
-        verdict(part, nil) || {:error, {:not_placed, if(is_atom(why), do: why, else: :reset)}}
+        verdict(part, moved) || {:error, {:not_placed, if(is_atom(why), do: why, else: :reset)}}
 
       # This side stopped it: a cancel, a file that changed, a send that
       # waited too long. The reset tells the other side to let go.
       {:error, why} ->
-        Stream.reset(stream, if(is_atom(why), do: why, else: :changed))
-        verdict(part, nil)
+        Stream.reset(stream, why)
+        verdict(part, moved)
         {:error, why}
     end
   end
 
-  # From here the other side may have all of it. It ends its side of the
-  # stream cleanly only after it placed the folder and said so, and
-  # resets it otherwise, so the stream's end says when to stop waiting.
-  defp finish(peer, stream, part, sent, tail, timeout) do
-    unknown = {:error, {:unknown, sent.sha}}
+  defp copy(_out, _io, 0), do: :ok
 
-    with :ok <- Stream.send(stream, tail, timeout),
-         :ok <- Stream.close(stream) do
-      case Stream.recv(stream, timeout) do
-        :eof -> verdict(part, sent) || ask(peer, part, sent)
-        {:error, {:reset, _why}} -> verdict(part, sent) || ask(peer, part, sent)
-        _other -> unknown
-      end
-    else
-      _error -> unknown
+  defp copy(out, io, left) do
+    case :file.read(io, min(left, 65_536)) do
+      {:ok, bytes} -> with :ok <- out.(bytes), do: copy(out, io, left - byte_size(bytes))
+      _shorter_than_listed -> {:error, :changed}
     end
   end
 
   # What the other side said of `part`, or nil if it said nothing in time.
-  defp verdict(part, sent) do
+  defp verdict(part, moved) do
+    id = moved.id
+
     receive do
-      {:verdict, ^part, {:placed, sha}} when sent != nil and sha == sent.sha -> {:ok, sent}
+      {:verdict, ^part, {:placed, ^id}} -> {:ok, moved}
       {:verdict, ^part, {:not_placed, why}} when is_atom(why) -> {:error, {:not_placed, why}}
     after
       5_000 -> nil
     end
   end
 
-  # The stream ended and no verdict came: it was said on a connection
-  # that died. The folder is there to be asked about.
-  defp ask(peer, part, sent) do
-    case placed?(peer, part, sent.sha) do
-      {:ok, true} -> {:ok, sent}
-      {:ok, false} -> {:error, {:not_placed, :unsaid}}
-      {:error, _why} -> {:error, {:unknown, sent.sha}}
-    end
-  end
-
-  # What a stream tells its owner unasked: that it paused and carried
-  # on, or ended badly. Each has been heard of already, by what `send/3`
-  # or `recv/2` did.
+  # A stream that ended badly tells its owner once, unasked. It has been
+  # heard of already, by what `send/3` or `recv/2` returned.
   defp forget(stream) do
     receive do
-      {:tether_stream, ^stream, _told} -> forget(stream)
+      {:tether_stream, ^stream, _closed} -> :ok
     after
       0 -> :ok
     end

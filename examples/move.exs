@@ -20,9 +20,9 @@ File.ln_s!("raw/roll.bin", Path.join(album, "latest"))
 
 System.put_env("MOVE_SECRET", Base.encode64(:crypto.strong_rand_bytes(32)))
 
-# The studio: whatever a stopped run left is swept, then the supervisor
+# The studio: moves nobody carried on for a day are swept, then the supervisor
 # its unpacks run under, and the listener.
-:ok = Move.Studio.sweep(root)
+:ok = Move.Studio.sweep(root, 86_400)
 
 {:ok, _studio} =
   Supervisor.start_link(
@@ -38,8 +38,7 @@ System.put_env("MOVE_SECRET", Base.encode64(:crypto.strong_rand_bytes(32)))
        secret: {System, :fetch_env!, ["MOVE_SECRET"]},
        authenticate: fn
          %{laptop: name} when is_binary(name) and byte_size(name) <= 32 ->
-           {:ok, name,
-            %{root: root, max_bytes: 1_000_000_000, unpacks: Move.Unpacks, listener: Move.Laptops}}
+           {:ok, name, %{root: root, max_bytes: 1_000_000_000, unpacks: Move.Unpacks}}
 
          _ ->
            {:error, :unauthorized}
@@ -76,15 +75,14 @@ end
 
 Tether.unwatch(studio)
 
-%{files: files, bytes: bytes} = Move.Folder.survey(album)
-IO.puts("laptop: album holds #{files} files, #{bytes} bytes")
+list = Move.Files.list(album)
+IO.puts("laptop: album is #{length(list)} entries, #{Move.Files.bytes(list)} bytes")
 
-{:ok, sent} = Move.push(Move.Studio.Link, album, "album")
-IO.puts("laptop: moved, #{sent.files} files, #{sent.bytes} bytes")
+{:ok, moved} = Move.push(Move.Studio.Link, album, "album")
+IO.puts("laptop: moved, #{moved.sent} of #{moved.bytes} bytes sent")
 IO.puts("studio: #{inspect(Enum.sort(File.ls!(Path.join(root, "album"))))}")
 
 IO.puts("laptop: the same name again: #{inspect(Move.push(Move.Studio.Link, album, "album"))}")
-
-IO.puts("laptop: is it in place? #{inspect(Move.placed?(Move.Studio.Link, "album", sent.sha))}")
+IO.puts("laptop: is it in place? #{inspect(Move.placed?(Move.Studio.Link, "album", moved.id))}")
 
 File.rm_rf!(work)
