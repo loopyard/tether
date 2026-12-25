@@ -241,7 +241,7 @@ defmodule Tether.WriterTest do
       assert marks(messages, w) == 1
       refute Enum.any?(frames(wrote(messages)), &bulk?/1)
       ping(w)
-      Writer.landed(w, 0)
+      Writer.landed(w)
       quiet(w)
     end
 
@@ -259,7 +259,7 @@ defmodule Tether.WriterTest do
         asked ->
           for _ <- 1..(asked - done) do
             ping(w)
-            Writer.landed(w, 0)
+            Writer.landed(w)
           end
 
           land(w, asked)
@@ -323,7 +323,7 @@ defmodule Tether.WriterTest do
 
       :ok = :sys.suspend(w)
       Writer.write(w, :erlang.term_to_binary({:cancel, 1}))
-      Writer.landed(w, 0)
+      Writer.landed(w)
       Writer.write(w, :erlang.term_to_binary({:cancel, 2}))
       :ok = :sys.resume(w)
 
@@ -340,17 +340,17 @@ defmodule Tether.WriterTest do
 
       parts.(1, 3_000_000)
       asked = marks(land(w, 0), w)
-      %{pace: pace} = :sys.get_state(w)
-      assert Tether.Pace.ahead(pace) == 0
-      assert pace.limit > @floor
+      %{ahead: ahead} = :sys.get_state(w)
+      assert Tether.Ahead.bytes(ahead) == 0
+      assert ahead.limit > @floor
 
       # Far less than an eighth of the limit: a ping is wanted all the same.
       parts.(2, 100)
       assert marks(quiet(w), w) == asked + 1
       land(w, asked)
-      %{pace: later} = :sys.get_state(w)
-      assert Tether.Pace.ahead(later) == 0
-      assert later.limit >= div(pace.limit * 9, 10)
+      %{ahead: later} = :sys.get_state(w)
+      assert Tether.Ahead.bytes(later) == 0
+      assert later.limit >= ahead.limit
     end
 
     # The ping asked for would wait behind what is held, and what is held

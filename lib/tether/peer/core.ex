@@ -48,7 +48,7 @@ defmodule Tether.Peer.Core do
   #   * `{:send_failed, reason}`, `:outbox_over`, `{:written, bytes, now}`,
   #     `{:writer_exit, reason}`: from and about the writer.
   #   * `:mark`: the writer has written bulk, and wants to know when it
-  #     has arrived: a ping goes after it (`Tether.Pace`), and the writer
+  #     has arrived: a ping goes after it (`Tether.Ahead`), and the writer
   #     is told so first (`:marked`).
   #   * `:replaced`, `{:replaced_proof, frame}`, `{:replaced_verified,
   #     boolean}`: another connection took this one's identity (the proof
@@ -94,9 +94,9 @@ defmodule Tether.Peer.Core do
   #
   # `{:send, envelope, bytes}`, `{:send_parts, envelope, bytes, message}`
   # (the frame that says a message is coming in parts, and the message,
-  # for the writer to send in parts after it), `:outbox_over`, `{:landed, heard}`
-  # (the oldest `:mark` not yet answered is, `heard` bytes having come
-  # since its ping), `:marked` (what is sent next is that ping),
+  # for the writer to send in parts after it), `:outbox_over`, `:landed`
+  # (the oldest `:mark` not yet answered is), `:marked` (what is sent next
+  # is that ping),
   # `{:reply, from, answer}`,
   # `{:start_timer, tag, ms}`, `{:cancel_timer, tag}`,
   # `{:monitor, tag, pid}`, `{:demonitor, tag}`,
@@ -337,7 +337,7 @@ defmodule Tether.Peer.Core do
       unanswered: 0,
       answered_at: nil,
       # What each ping not yet answered was for, oldest first: a :beat, or
-      # a :mark of the writer's, with the bytes that had come by then.
+      # a :mark of the writer's.
       pings: :queue.new(),
       rand: config.rand,
       out: []
@@ -627,7 +627,7 @@ defmodule Tether.Peer.Core do
   # The ping is made here, after the bulk is written: it says how many
   # casts were sent before it.
   defp on(:mark, %{writer: true, status: :up} = core),
-    do: core |> emit(:marked) |> ping({:mark, core.bytes_in})
+    do: core |> emit(:marked) |> ping(:mark)
 
   defp on(:mark, core), do: core
 
@@ -2828,11 +2828,8 @@ defmodule Tether.Peer.Core do
       {:empty, _} ->
         core
 
-      {{:value, {:mark, bytes_in}}, pings} ->
-        emit(
-          %{core | pings: pings, answered_at: core.last_heard},
-          {:landed, core.bytes_in - bytes_in}
-        )
+      {{:value, :mark}, pings} ->
+        emit(%{core | pings: pings, answered_at: core.last_heard}, :landed)
 
       {{:value, :beat}, pings} ->
         core = %{

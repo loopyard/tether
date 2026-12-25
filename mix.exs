@@ -52,6 +52,7 @@ defmodule Tether.MixProject do
         ],
         # Internal modules the docs name on purpose, without a page to link to.
         skip_code_autolink_to: [
+          "Tether.Ahead",
           "Tether.Backoff",
           "Tether.Callback",
           "Tether.Calls",
@@ -66,7 +67,6 @@ defmodule Tether.MixProject do
           "Tether.Listener.Registrar",
           "Tether.Listener.Registry",
           "Tether.Outbox",
-          "Tether.Pace",
           "Tether.Peer",
           "Tether.Peer.Core",
           "Tether.Resume",

@@ -26,16 +26,16 @@ defmodule Tether.Peer.Writer do
   # What is written can't be overtaken any more: it waits in the socket's
   # buffer and the network's, megabytes of it on a slow link, and a
   # message written after it waits behind it. So parts and streams' bytes
-  # (bulk) are written only while `Tether.Pace` says there is room: until
+  # (bulk) are written only while `Tether.Ahead` says there is room: until
   # then they stay here, where a message handed over goes ahead of them.
   # To learn what has arrived, it asks the peer for a ping (`{:mark,
   # self()}`) after bulk it wrote, is handed it next after `marked/1`, so
-  # it knows what went before it, and is told of the pong (`landed/2`).
-  # Pacing never ends a connection: with no pong for `send_timeout:` bulk
-  # goes unpaced until one comes, and it is the socket that says whether
-  # the other end still takes any.
-  # Bulk is not paced once a flush is asked for (the connection is
-  # ending, and the peer reads no pong), nor are parts while anything is
+  # it knows what went before it, and is told of the pong (`landed/1`).
+  # This never ends a connection: with no pong for `send_timeout:` bulk
+  # goes without waiting until one comes, and it is the socket that says
+  # whether the other end still takes any.
+  # Nor does bulk wait once a flush is asked for (the connection is
+  # ending, and the peer reads no pong), nor do parts while anything is
   # held for a message to be done: the ping would be held too.
   #
   # A call whose caller stopped waiting before its turn came (`deadline`)
@@ -63,7 +63,7 @@ defmodule Tether.Peer.Writer do
   # (`{:tether_send_failed, t, reason}`), and it ends.
   use GenServer
 
-  alias Tether.Pace
+  alias Tether.Ahead
   alias Tether.Peer.Core
   alias Tether.Transport
   alias Tether.Transport.Frames
@@ -116,7 +116,7 @@ defmodule Tether.Peer.Writer do
   Hand it a frame of stream `id` (`size` bytes), to go in the stream's
   lane after the frames of it handed over before. A frame of its bytes
   comes as `[head, bytes]` (`Tether.Peer.Core.bytes_head/2`), and goes in
-  more than one if it is more than a piece (`Tether.Pace.piece/1`).
+  more than one if it is more than a piece (`Tether.Ahead.piece/1`).
   """
   @spec stream(pid(), pos_integer(), iodata(), non_neg_integer()) :: :ok
   def stream(writer, id, data, size), do: GenServer.cast(writer, {:stream, id, data, size})
@@ -125,9 +125,9 @@ defmodule Tether.Peer.Writer do
   @spec marked(pid()) :: :ok
   def marked(writer), do: GenServer.cast(writer, :marked)
 
-  @doc "The oldest such ping has been answered, `heard` bytes having come since it went."
-  @spec landed(pid(), non_neg_integer()) :: :ok
-  def landed(writer, heard), do: GenServer.cast(writer, {:landed, heard})
+  @doc "The oldest such ping has been answered."
+  @spec landed(pid()) :: :ok
+  def landed(writer), do: GenServer.cast(writer, :landed)
 
   @doc "Ask it to say `{:flushed, writer, ref}` once all handed to it so far is written."
   @spec flush(pid(), reference()) :: :ok
@@ -160,13 +160,13 @@ defmodule Tether.Peer.Writer do
        # How far bulk may run ahead; the pings written and not yet
        # answered, oldest first; the bulk written up to the last; whether
        # one is asked for and not yet written, and is the next frame.
-       pace: Pace.new(now()),
+       ahead: Ahead.new(),
        marks: :queue.new(),
        marked: 0,
        asked?: false,
        ping_next?: false,
        # Since when an answer is waited for with none having come, and
-       # whether that has been too long: bulk is then not paced.
+       # whether that has been too long: bulk then waits for none.
        since: now(),
        loose?: false,
        flushes: [],
@@ -178,7 +178,7 @@ defmodule Tether.Peer.Writer do
 
   @impl true
   # Taken at once, whatever is held: it is no frame, and has no turn.
-  def handle_cast({:landed, _heard} = item, state), do: next(take(item, state, true))
+  def handle_cast(:landed, state), do: next(take(:landed, state, true))
 
   def handle_cast(item, state) do
     if :queue.is_empty(state.held),
@@ -247,14 +247,11 @@ defmodule Tether.Peer.Writer do
 
   # The ping asked for, on its own: all bulk written so far is before it.
   defp take({:write, bytes, _deadline}, %{ping_next?: true} = state, _batch?) do
-    {mark, pace} = Pace.mark(state.pace, now())
-
     write_frame(
       %{
         state
-        | pace: pace,
-          marks: :queue.in(mark, state.marks),
-          marked: pace.sent,
+        | marks: :queue.in(Ahead.mark(state.ahead, now()), state.marks),
+          marked: state.ahead.sent,
           asked?: false,
           ping_next?: false
       },
@@ -313,11 +310,11 @@ defmodule Tether.Peer.Writer do
 
   defp take(:marked, state, _batch?), do: {:ok, %{state | ping_next?: true}}
 
-  defp take({:landed, heard}, state, _batch?) do
+  defp take(:landed, state, _batch?) do
     {{:value, mark}, marks} = :queue.out(state.marks)
     now = now()
-    pace = Pace.landed(state.pace, mark, now, heard)
-    {:ok, %{state | pace: pace, marks: marks, since: now, loose?: false}}
+    ahead = Ahead.landed(state.ahead, mark, now)
+    {:ok, %{state | ahead: ahead, marks: marks, since: now, loose?: false}}
   end
 
   # Answered once nothing handed over before it is left to write.
@@ -330,19 +327,20 @@ defmodule Tether.Peer.Writer do
   # Whether a message in parts or a stream has more to write.
   defp busy?(state), do: not (:queue.is_empty(state.going) and :queue.is_empty(state.turns))
 
-  defp may_slice?(state), do: busy?(state) and (Pace.room?(state.pace) or unpaced?(state))
+  defp may_slice?(state), do: busy?(state) and (Ahead.room?(state.ahead) or free?(state))
 
-  defp unpaced?(state),
+  # Bulk that waits for no answer.
+  defp free?(state),
     do: state.loose? or state.flushes != [] or not :queue.is_empty(state.held)
 
-  # A ping is asked for when `Tether.Pace` wants one, and never two at
+  # A ping is asked for when `Tether.Ahead` wants one, and never two at
   # once. So whenever bulk waits, one is on its way or asked for.
   defp ask(%{asked?: true} = state), do: state
 
   defp ask(state) do
     waiting? = not :queue.is_empty(state.marks)
 
-    if Pace.ask?(state.pace, state.marked, waiting?, busy?(state)) do
+    if Ahead.ask?(state.ahead, state.marked, waiting?, busy?(state)) do
       send(state.owner, {:mark, self()})
       %{state | asked?: true, since: if(waiting?, do: state.since, else: now())}
     else
@@ -415,12 +413,12 @@ defmodule Tether.Peer.Writer do
 
   # One frame of bulk: a part of the message under way, or the next
   # stream's next frame, each in turn when both have some. While something
-  # is held for a message to be done, only that message goes unpaced.
+  # is held for a message to be done, only that message goes without waiting.
   defp slice(state) do
     cond do
       :queue.is_empty(state.turns) -> part(state)
       :queue.is_empty(state.going) -> lane(state)
-      not Pace.room?(state.pace) and state.flushes == [] and not state.loose? -> part(state)
+      not Ahead.room?(state.ahead) and state.flushes == [] and not state.loose? -> part(state)
       state.streams_next -> lane(%{state | streams_next: false})
       true -> part(%{state | streams_next: true})
     end
@@ -431,13 +429,12 @@ defmodule Tether.Peer.Writer do
   defp lane(state) do
     {{:value, id}, turns} = :queue.out(state.turns)
     {{:value, {data, size}}, rest} = :queue.out(Map.fetch!(state.lanes, id))
-    {data, wrote, size, rest} = piece(id, data, size, rest, Pace.piece(state.pace))
+    {data, wrote, size, rest} = piece(id, data, size, rest, Ahead.piece(state.ahead))
     out = if state.stream?, do: [Frames.header(wrote), data], else: data
-    at = now()
 
     case Transport.send(state.t, out) do
       :ok ->
-        state = state |> progress(size) |> bulk(size, at)
+        state = state |> progress(size) |> bulk(size)
 
         if :queue.is_empty(rest),
           do: {:ok, %{state | lanes: Map.delete(state.lanes, id), turns: turns}},
@@ -464,10 +461,9 @@ defmodule Tether.Peer.Writer do
   # what it held goes now, and what waited for it is taken, in order.
   defp part(state) do
     {{:value, {message, at}}, rest} = :queue.out(state.going)
-    n = min(byte_size(message) - at, Pace.piece(state.pace))
+    n = min(byte_size(message) - at, Ahead.piece(state.ahead))
     head = part_head(n)
     chunk = binary_part(message, at, n)
-    started = now()
 
     data =
       if state.stream?,
@@ -476,24 +472,19 @@ defmodule Tether.Peer.Writer do
 
     case Transport.send(state.t, data) do
       :ok when at + n < byte_size(message) ->
-        {:ok,
-         bulk(
-           %{progress(state, n) | going: :queue.in_r({message, at + n}, rest)},
-           n,
-           started
-         )}
+        {:ok, bulk(%{progress(state, n) | going: :queue.in_r({message, at + n}, rest)}, n)}
 
       :ok ->
         :erlang.garbage_collect()
-        release(bulk(%{progress(state, n) | going: rest}, n, started))
+        release(bulk(%{progress(state, n) | going: rest}, n))
 
       {:error, reason} ->
         {:error, reason, state}
     end
   end
 
-  # `n` bytes of bulk were written, from `at`.
-  defp bulk(state, n, at), do: %{state | pace: Pace.wrote(state.pace, n, at)}
+  # `n` bytes of bulk were written.
+  defp bulk(state, n), do: %{state | ahead: Ahead.wrote(state.ahead, n)}
 
   # What waited for a message to be done, in order, until one has to
   # wait again. Not batched: a batch would take from the mailbox what

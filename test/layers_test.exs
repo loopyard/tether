@@ -25,6 +25,7 @@ defmodule Tether.LayersTest do
   @said [Tether.Codec, Tether.Canonical, Tether.Handler]
 
   @rules [
+    Tether.Ahead,
     Tether.Backoff,
     Tether.Calls,
     Tether.Casts,
@@ -33,7 +34,6 @@ defmodule Tether.LayersTest do
     Tether.Listener.Addresses,
     Tether.Listener.Registry,
     Tether.Outbox,
-    Tether.Pace,
     Tether.Resume,
     Tether.Running,
     Tether.Streams

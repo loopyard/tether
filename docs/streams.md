@@ -189,44 +189,50 @@ socket's buffer and the network's, and those hold megabytes. On a slow
 link that is seconds, and a call written after them waits them out. So
 the writer keeps bulk back, and lets out only so much at a time:
 
-> **A message waits behind at most 20 KB of bulk, or what the link moves
-> in its round trip and 100 ms more, whichever is greater.** (In two
-> round trips, where one is over 100 ms.)
+> **A message waits behind at most 16 KB of bulk, or what the link moves
+> in its round trip and 100 ms more, whichever is greater.** (200 ms
+> more, where the round trip is that long.)
 
-At 100 kB/s that is 20 KB, 0.2 seconds. At 1 MB/s with a round trip of
-200 ms it is 400 KB, which is what it takes to keep such a link full.
+At 100 kB/s that is 16 KB, a sixth of a second. At 1 MB/s with a round
+trip of 200 ms it is 400 KB, twice what such a link holds, which is what
+it takes to keep it full.
 
-How fast the link moves, and how long it is, are measured as it goes. The
-writer has a ping sent after some of the bulk, and since frames keep
-their order, its pong says that all of the bulk before it has arrived.
-The best speed of the last 2 to 4 seconds counts, so a link that slows is
-believed within seconds. A connection starts at 16 KB and at most doubles
-with each answer, as TCP does. Any peer answers pings, so the other side
-needs no new build.
+One rule does this. The writer has a ping sent after some of the bulk,
+and since frames keep their order, its pong says that all of the bulk
+before it has arrived. A pong is *in time* if it comes no later than one
+with no bulk ahead of its ping would, and those 100 to 200 ms more. One in
+time raises the limit to as much as would still have been; a late one cuts
+it to as much as would have been. A connection starts at 16 KB, and never
+goes under it. Any peer answers pings, so the other side needs no new
+build.
 
-A pong that had bulk ahead of it says nothing of the round trip, since on
-a full link that is only the time the bulk took. So every ten seconds or
-more (forty round trips, on a long link) the writer lets all of the bulk
-land and sends a ping on its own. It does so before the first bulk of a
-connection too, which costs that one round trip, and a few times in the
-first seconds. A shorter round trip is believed at once, and a longer one
-after sixteen such pings running. A route that becomes longer is slow for
-about half a minute, until it is.
+How long a ping takes with no bulk ahead of it is asked before the first
+bulk of a connection, which costs that one round trip, and again every ten
+seconds or more: the writer lets all of the bulk land and sends a ping on
+its own. While the pipe empties and fills again the stream moves less,
+which costs it a few per cent.
 
 Where the bound is not exact:
 
-- Pongs that are late for a reason of their own make the link look
-  longer until one is on time. With four in five late by up to 300 ms,
-  as much as 1.6 times the bound is ahead of a message, and 2.5 times in
-  the first seconds of a connection. The stream goes on, at between 0.3
-  and 0.6 of the speed of the link.
 - With bulk going both ways, each side's pongs wait behind the other's
-  bulk. Each takes that off, and the bound holds. If the other side runs
-  a build from before this, it holds none of its bulk back, and the pongs
-  can be seconds behind it.
+  bulk. A message can then wait up to half a second more, and the two
+  directions share the link unevenly: one can be left with a small part of
+  its speed for as long as both go on.
+- Pongs that are late for a reason of their own make the link look slower
+  or longer than it is. With a pause of 200 ms every two seconds the stream
+  keeps over 80% of the link and up to 2.5 times the bound is ahead of a
+  message. With four pongs in five late, by up to 300 ms, it is up to four
+  times, and the stream moves at between 4% and 65% of the link.
+- Where other traffic keeps the network's own queue full, a message waits
+  that queue out whatever is done here, and a stream gives way to that
+  traffic rather than add to it.
 - A link that slows still holds what was right for it before.
 
-Pacing never ends a connection. With no pong for `send_timeout`, bulk
+A round trip of more than 200 ms is longer than the slack, so the limit
+grows slowly there: at 1 MB/s and 600 ms a stream moves at an eighth of the
+link in its first ten seconds, and at somewhat under half of it later.
+
+This never ends a connection. With no pong for `send_timeout`, bulk
 goes without waiting for one until the next comes: on a slow link that is
 moving, a pong can take that long. If the other side has stopped, the
 socket fills, and a write it does not take in `send_timeout` ends the
@@ -411,15 +417,19 @@ before is the same build without the bound above:
 
 | The link | Stream, before | after | Call, before (median, worst) | after |
 |---|---|---|---|---|
-| 100 kB/s, 40 ms | 98 kB/s | 94 kB/s | 6,648 ms, 6,648 ms | 127 ms, 193 ms |
-| 500 kB/s, 40 ms | 500 kB/s | 471 kB/s | 2,001 ms, 2,001 ms | 100 ms, 168 ms |
-| 1 MB/s, 200 ms | 829 kB/s | 784 kB/s | 1,135 ms, 1,891 ms | 292 ms, 440 ms |
-| 5 MB/s, 20 ms | 5,005 kB/s | 4,857 kB/s | 121 ms, 123 ms | 69 ms, 112 ms |
-| 10 MB/s, 100 ms | 5,175 kB/s | 5,980 kB/s | 113 ms, 116 ms | 110 ms, 158 ms |
-| 50 MB/s, 2 ms | 46,943 kB/s | 50,507 kB/s | 13 ms, 31 ms | 13 ms, 16 ms |
+| 100 kB/s, 40 ms | 105 kB/s | 97 kB/s | 6,627 ms, 6,627 ms | 137 ms, 161 ms |
+| 500 kB/s, 40 ms | 500 kB/s | 492 kB/s | 1,981 ms, 2,013 ms | 92 ms, 106 ms |
+| 1 MB/s, 200 ms | 1,004 kB/s | 939 kB/s | 947 ms, 949 ms | 292 ms, 520 ms |
+| 5 MB/s, 20 ms | 5,002 kB/s | 4,965 kB/s | 109 ms, 185 ms | 69 ms, 109 ms |
+| 10 MB/s, 100 ms | 6,880 kB/s | 6,686 kB/s | 142 ms, 151 ms | 110 ms, 152 ms |
+| 50 MB/s, 2 ms | 50,556 kB/s | 50,557 kB/s | 13 ms, 15 ms | 13 ms, 19 ms |
 
-These are seconds 4 to 12 of a connection, while its round trip is still
-being checked: the slower links lose a few per cent to that.
+These are seconds 4 to 12 of a connection, over TCP; over TLS they are the
+same within a few per cent. Between two network namespaces on Linux, with
+the kernel's own rate, delay and 1 MB queue in place of the proxy, a call at
+100 kB/s took 7,076 ms before and 160 ms after. With bulk going both ways
+there it took 390 to 460 ms, and on that link and two faster ones the slower
+direction moved between a tenth and nine tenths of what the other did.
 
 `test/bulk_test.exs` measures it on every run, at 100 kB/s over TCP and
 TLS.

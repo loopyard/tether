@@ -1384,21 +1384,18 @@ defmodule Tether.PeerCoreTest do
       assert %{unanswered_pings: 1, rtt_ms: nil} = Core.info(core, 100)
 
       {core, effects} = Core.handle(core, data({:pong, 0, 0}, 110))
-      assert landed(effects) != []
+      assert :landed in effects
       assert %{unanswered_pings: 1, rtt_ms: nil} = Core.info(core, 110)
 
       {core, effects} = Core.handle(core, data({:pong, 0, 0}, 150))
-      assert landed(effects) == []
+      refute :landed in effects
       assert %{unanswered_pings: 0, rtt_ms: 50} = Core.info(core, 150)
 
       {core, effects} = Core.handle(core, data({:pong, 0, 0}, 160))
-      assert landed(effects) != []
+      assert :landed in effects
       {_core, effects} = Core.handle(core, data({:pong, 0, 0}, 170))
-      assert landed(effects) == []
+      refute :landed in effects
     end
-
-    # How many bytes came since each mark answered.
-    defp landed(effects), do: for({:landed, heard} <- effects, do: heard)
 
     test "a mark says the casts sent before it, and one for a connection that ended is nothing" do
       core = up(:client)

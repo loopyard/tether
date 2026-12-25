@@ -32,7 +32,7 @@ defmodule Tether.BulkTest do
   long a call and a cast take while a stream, or a big message, fills a
   link of 100 kB/s. Every buffer between the two ends (the sockets' and
   the proxy's) is there to be filled, as it is on a real one; the writer
-  leaves it unfilled (`Tether.Pace`).
+  leaves it unfilled (`Tether.Ahead`).
   """
   use ExUnit.Case, async: true
 
@@ -43,7 +43,7 @@ defmodule Tether.BulkTest do
   alias Tether.Test.SlowLink
 
   @rate 100_000
-  # At this rate the bound (docs/streams.md) is about half a second, and
+  # At this rate the bound (docs/streams.md) is about a sixth of a second, and
   # before it a call took 5 to 12 seconds. The middle of several, and well
   # over the bound, so that a busy machine is not a failure.
   @most_ms 3_000

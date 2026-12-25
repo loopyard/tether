@@ -414,12 +414,12 @@ defmodule Tether.Peer do
 
   defp effect(:marked, state), do: state
 
-  defp effect({:landed, heard}, %{writer: writer} = state) when writer != nil do
-    Writer.landed(writer, heard)
+  defp effect(:landed, %{writer: writer} = state) when writer != nil do
+    Writer.landed(writer)
     state
   end
 
-  defp effect({:landed, _heard}, state), do: state
+  defp effect(:landed, state), do: state
 
   # Said to itself, so the connection ends after what is being handled.
   defp effect(:outbox_over, state) do
