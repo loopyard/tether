@@ -196,6 +196,8 @@ File.stream!("sales.csv", 65_536) |> Enum.into(stream)
 
 The last line returns once headquarters has written the whole file and its handler has returned. Neither side holds more than 1 MB of a stream unread, and a fast sender waits for a slow reader. A stream ends with its connection and is not resumed. [Streams](docs/streams.md) covers forwarding a TCP port, resets and limits.
 
+[Moving a folder](docs/moving-a-folder.md) is a worked example that puts a call, a stream and a cast together: a folder arrives on the other machine whole or not at all, and a move the link cut carries on with only the files that had not arrived. Run it with `elixir examples/move.exs`.
+
 ## Calling from Erlang
 
 Use `-behaviour(tether).` and return the reply directly from `handle_call/2`. The [Erlang example](https://github.com/loopyard/tether/blob/main/examples/tether_ping.erl) starts both ends under an OTP supervisor with `tether:listener_child_spec/1` and `tether:client_child_spec/1`.
@@ -229,4 +231,4 @@ Use distributed Erlang inside a cluster you control. Connected nodes can run cod
 
 [Loopyard](https://loopyard.ai) runs Tether between its relays and loopyard.ai. This is 0.1.0, the first release. `Tether.Authority` is experimental, and nobody outside the project has reviewed the security design.
 
-[Build a protocol](docs/guide.md) · [Operate a listener](docs/operations.md) · [Security](docs/security.md) · [Delivery guarantees](docs/spec.md) · [Streams](docs/streams.md) · [Tests and proofs](docs/testing.md) · [Alternatives](docs/why.md) · [Changelog](CHANGELOG.md)
+[Build a protocol](docs/guide.md) · [Operate a listener](docs/operations.md) · [Security](docs/security.md) · [Delivery guarantees](docs/spec.md) · [Streams](docs/streams.md) · [Moving a folder](docs/moving-a-folder.md) · [Tests and proofs](docs/testing.md) · [Alternatives](docs/why.md) · [Changelog](CHANGELOG.md)
