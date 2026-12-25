@@ -71,7 +71,6 @@ other way round. Both examples are run by `test/stream_test.exs`.
 | | |
 |---|---|
 | `open(peer, open, timeout \\ 5000)` | `{:ok, stream}` once the other side's handler accepted it |
-| `open(peer, open, timeout: 5000, resume: 60_000)` | the same, and the stream waits up to 60 seconds for its connection to be made again (9, below) |
 | `send(stream, iodata, timeout \\ 5000)` | `:ok` once every byte is within the window and handed to the connection |
 | `recv(stream, timeout \\ 5000)` | `{:ok, bytes}`, whatever has come; `:eof` once the other side closed |
 | `close(stream)` | this side sends no more; the other side reads to `:eof` |
@@ -79,23 +78,6 @@ other way round. Both examples are run by `test/stream_test.exs`.
 | `controlling_process(stream, pid)` | hand it to another process |
 | `Tether.streams(peer)` | the streams open on a connection: bytes each way, window, credit, and how long a send has waited for credit |
 | `handle_stream(open, peer)` in `Tether.Handler` | `{:accept, fun}`, run with the stream in a process of its own, or `{:refuse, reason}` |
-
-## Carry on over a poor link
-
-A long transfer over a link that drops starts again from nothing each
-time, unless the stream is opened to wait for the next connection:
-
-```elixir
-{:ok, stream} = Tether.Stream.open(hq, {:upload, "report.pdf"}, resume: 60_000)
-File.stream!("report.pdf", 65_536) |> Enum.into(stream)
-:ok = Tether.Stream.close(stream)
-```
-
-The connection ends and is made again, and the copy goes on from the
-last byte the other side took: nothing lost, nothing twice. Neither the
-code above nor the handler that takes it changes. If no connection comes
-within the minute the stream ends as any other does, with
-`:disconnected`. How it works is [below](#9-a-stream-that-outlives-its-connection).
 
 ## The decisions
 
@@ -295,8 +277,7 @@ process, the caller), with `[:safe]`, checked to be plain data, and
 bounded by `max_frame_bytes:`, as a message is.
 
 `test/revisions/6.txt` pins every frame of revision 6, and
-`test/revisions/5.txt` still holds for revision 5. Revision 7 adds two
-frames, for streams that outlive their connection (9, below).
+`test/revisions/5.txt` still holds for revision 5.
 
 ### 6. The handler: an optional `handle_stream/2`
 
@@ -325,7 +306,7 @@ anything else is `{:refused, :bad_reply}`.
 | the owner returns or exits normally | this side's direction is closed (the other side reads to `:eof`); if the other direction is still open it is reset, `:closed` |
 | the owner crashes | reset, `:owner_down` |
 | `open/3` times out | reset, `:timeout`; the other side's handler may have started, and is stopped |
-| the connection ends, and it was opened without `resume:` | over: waiting calls return `{:error, :disconnected}`, the owner is told `{:closed, :disconnected}`, and a handler's process is stopped, as a call's is |
+| the connection ends | over: waiting calls return `{:error, :disconnected}`, the owner is told `{:closed, :disconnected}`, and a handler's process is stopped, as a call's is |
 | the other side resets | waiting and later calls return `{:error, {:reset, reason}}`, after whatever had already come; the owner is told |
 
 **A stream has its place until its handler has ended.** It counts in
@@ -428,135 +409,23 @@ Memory stays flat: `test/stream_large_test.exs` sends 256 MB each way,
 made as it goes and read as it comes, and the node's binaries grow by
 about 2 MB, a peer's heap by under 64 KB.
 
-### 9. A stream that outlives its connection
+### 9. A stream ends with its connection
 
-`resume: ms` when opening asks for a stream that waits up to `ms` for its
-connection to be made again. It is off unless asked for, and a stream
-without it is exactly what it was.
+Nothing of it is kept, and `Tether.Stream` doesn't carry it on over the
+next connection. Both ends know: calls return `{:error, :disconnected}`,
+the opener is sent `{:tether_stream, stream, {:closed, :disconnected}}`,
+and the handler is stopped. What neither end's `Tether.Stream` can say is
+how much of it the other side has made use of. Only the application there
+knows that.
 
-**One stream, a leg on each connection.** Such a stream is kept by a
-small process on each side, which is what its `Tether.Stream` names and
-which is there when the connection is not. It runs over ordinary streams,
-one on each connection, a *leg*. So everything above holds of a leg as
-it is: its window, its turn among the others, its place in
-`max_streams:`.
+So the application carries on. When it is connected again it asks the
+other side what arrived, with a call, and sends the rest on a new stream:
 
-**Offsets decide where it carries on.** Every byte has a number, counted
-from the stream's first. A leg begins with each side saying how many it
-has received, and the other sends from there. What was on its way when
-the connection ended is sent again, and what had arrived is not.
-
-```text
-writer                                  reader
-  | -- bytes 0 to 700,000 --------------> |  received 400,000 when
-  x        the connection ends            x  the connection ended
-  |        another is made                |
-  | <------------- "I have 400,000" ----- |
-  | -- bytes 400,000 to 700,000 --------> |
+```elixir
+{:ok, have} = Tether.call(hq, {:received, "report.pdf"})
+{:ok, stream} = Tether.Stream.open(hq, {:upload, "report.pdf", from: have})
 ```
 
-**The sender keeps what it can't be sure of, and no more than a window.**
-A byte is let go when the other side says its application has read it.
-Until then it counts against the window, so a `send/3` past the window
-waits, connected or not, as it does for any stream. While it is paused
-each side holds at most a window unread and a window sent: with the
-default of 1 MB, 2 MB a stream on each side, for however long the pause.
-Connected, the leg has a window of its own besides, as any stream does:
-3 MB. The window is the smaller of the two sides'.
-
-**Who may carry it on.** Only the peer that opened it: the same id, given
-by `authenticate:` after the same handshake, with a key of 16 random
-bytes that only the two ends have seen. Another id that sends the right
-key is told what one that made it up is, `:gone`, and the stream goes on
-waiting for its own. A listener without `authenticate:` can't tell one
-peer from another, so it keeps no stream, and one opened with `resume:`
-there ends with its connection.
-
-**What each end is told.** The calls stay as they are and wait: a
-`send/3` or `recv/2` with time left returns when the stream carries on.
-The owner hears of the pause, in messages like the one it already gets
-when a stream ends badly:
-
-| Message to the owner | When |
-|---|---|
-| `{:tether_stream, stream, :paused}` | the connection ended, and the stream waits for another |
-| `{:tether_stream, stream, :resumed}` | it carries on |
-| `{:tether_stream, stream, {:closed, :disconnected}}` | the time ran out: it is over, as any stream is whose connection ended |
-
-An owner that ignores them loses nothing. Telemetry has the same two
-moments, `[:tether, :stream, :pause]` and `[:tether, :stream, :resume]`,
-with the bytes held and how long the pause was.
-
-**How long, and what is left after.** The wait is the shortest of what
-the opener asked for and each side's `stream_resume_ms:` (60 seconds;
-0 keeps none). Each pause has the whole of it. Past it both sides end
-the stream, `:disconnected`: waiting calls are told, a handler still
-running is stopped, and everything held is let go. So is it when the
-client or the listener stops. What is remembered of a stream that ended
-cleanly is its key, to answer a peer that missed the last word: for each
-id as many as `max_streams:`, for the last 1,024 ids.
-
-**Its handler counts.** The stream has its place in `max_streams:` until
-its handler has returned, so a peer that opens and resets in a loop is
-refused `:busy` and never has more handlers running than streams. The
-kept streams of an id are counted apart from the ordinary ones of its
-connection, so an id that is back while its kept streams still wait can
-have both: up to twice `max_streams:` handlers. A handler still running
-after a reset is stopped once a pause's time has passed (at least the 5
-seconds of any stream); one whose stream ended cleanly runs to its own
-end.
-
-| While it is paused | Then |
-|---|---|
-| a `send/3` waits for room | it goes on waiting, and finishes on the next leg; past its timeout the stream is reset, as always |
-| bytes had arrived and were not read | they are read as if nothing had happened |
-| a side calls `close/1` or `reset/2` | it returns `:ok`, and the other side hears on the next leg, after the bytes before it |
-| the owner exits or crashes | as in 7: the other side hears on the next leg |
-| everything had crossed, and only the other side's last word is missing | it is asked for on the next leg; if none comes, or the other side has forgotten the stream, nothing is lost: what came is read, then `:eof` |
-| a side resets the stream when the other knows that everything has crossed | the reset is answered and changes nothing there: a clean end stays one |
-| the connection ends again before both sides have spoken | nothing is lost by it: the next leg starts from the same offsets |
-| the last frames of the connection that ended are read after the next is up | they are let go: a stream never goes back to an older connection, and has one leg on each |
-| the other side comes back as a build that speaks only revision 6 | it can't be asked, so the stream waits out its time and ends |
-
-**With an older peer.** The frames that open a leg are revision 7. On a
-connection of revision 6 `resume:` is let go of: the stream opens as any
-other, and ends with its connection. On revision 5 there are no streams,
-and `open/3` says `:unsupported` as before. Either end can be deployed
-first.
-
-**What it is not.** It is not a stored file. A stream lives as long as
-the two programs do: a client that restarts has no memory of it, and the
-handler on the other side gives up when the time runs out. A copy that
-must survive that asks the other side how much it has and opens a new
-stream from there.
-
-### Deploy streams that carry on
-
-- **In any order.** Revision 7 speaks to 6, and to 5. `resume:` does
-  something only once both ends run a build that speaks 7; until then the
-  stream opens as an ordinary one and ends with its connection.
-- **Restarting either program ends its streams.** They are held in
-  memory. The end that restarted has none, so the other asks to carry on,
-  is told `:gone`, and its owner `{:closed, :disconnected}`. Deploying a
-  listener does this to every stream it keeps, so a sender that must
-  finish opens another, from what the other side says it has.
-- **Several instances behind one address need the same one each time.**
-  A stream is kept by the listener that took it. A reconnect that a load
-  balancer sends to another instance is told `:gone`. Route by client, or
-  give each instance an address of its own.
-- **Going back to revision 6 leaves paused streams waiting.** An older
-  build can't be asked for them, so the end that still runs the newer one
-  keeps each until its time runs out, then says `:disconnected`. Set
-  `stream_resume_ms:` no longer than you would want that to be.
-- **Count three windows a stream.** Connected, each side holds up to
-  three times `stream_window_bytes:` for each kept stream, and two while
-  it is paused. A listener takes all three from `max_listener_bytes:`,
-  and refuses `:busy` past it: at the defaults (1 MB, 1 GB) that is about
-  340 kept streams across all its clients. An id can have `max_streams:`
-  of them (32), so 96 MB. Lower the window where many clients keep
-  streams.
-
-The rules are data (`Tether.Resume`). A TLA+ model of both sides and
-their legs says that nothing is lost, repeated or left waiting, wherever
-connections end, and its traces are replayed through the code
-([testing.md](testing.md)).
+That works after a restart of either program too, since what arrived is
+wherever the application put it. A copy that must be whole or not there at
+all is written beside its place and renamed once it is all there.

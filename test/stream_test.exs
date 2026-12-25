@@ -811,11 +811,31 @@ defmodule Tether.StreamTest do
         Tether.stop(listener)
       end
     end
+
+    # 7 is not spoken any more (Tether.Handshake), and a build that lists
+    # it lists 6 too.
+    test "a build that lists 7 as well is spoken to in 6, streams and all" do
+      for newer <- [:client, :server] do
+        {listener, c, s} = pair_with_old(newer, [5, 6, 7])
+
+        for peer <- [c, s] do
+          assert {:ok, %{revision: 6}} = Tether.info(peer)
+          assert {:ok, :pong} = Tether.call(peer, :ping)
+          assert {:ok, stream} = Stream.open(peer, :echo)
+          :ok = Stream.send(stream, "both ways")
+          :ok = Stream.close(stream)
+          assert {:eof, "both ways"} = read_all(stream)
+        end
+
+        Tether.stop(c)
+        Tether.stop(listener)
+      end
+    end
   end
 
-  # A listener and a client of which one speaks only revision 5, as a
-  # build from before streams does.
-  defp pair_with_old(old) do
+  # A listener and a client of which one speaks other revisions: 5 alone,
+  # as a build from before streams does, if not said.
+  defp pair_with_old(old, revisions \\ [5]) do
     test = self()
 
     {:ok, listener} =
@@ -831,7 +851,7 @@ defmodule Tether.StreamTest do
       )
 
     if old == :server,
-      do: :sys.replace_state(Listening.registrar(listener), &put_in(&1.peer.revisions, [5]))
+      do: :sys.replace_state(Listening.registrar(listener), &put_in(&1.peer.revisions, revisions))
 
     options =
       Tether.Options.validate!(
@@ -849,7 +869,7 @@ defmodule Tether.StreamTest do
         :client
       )
 
-    options = if old == :client, do: %{options | revisions: [5]}, else: options
+    options = if old == :client, do: %{options | revisions: revisions}, else: options
     {:ok, c} = GenServer.start_link(Tether.Peer, options)
     wait_up(c)
     {listener, c, Listening.peers(listener) |> hd() |> elem(1)}

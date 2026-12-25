@@ -503,7 +503,7 @@ defmodule Tether.HandshakeModelTest do
               {:refuse, {:refused, :no_common_version, <<3::32>>}, :no_common_version}} = results
 
       assert hint =~ "this side speaks 1, 2, the server speaks 3. This side is the older"
-      assert [{:hello, <<5::32, 6::32, 7::32>>, "demo", _, _, _}] = frames.client
+      assert [{:hello, <<5::32, 6::32>>, "demo", _, _, _}] = frames.client
       assert [{:refused, :no_common_version, <<3::32>>}] = frames.server
     end
 
@@ -798,12 +798,11 @@ defmodule Tether.HandshakeModelTest do
       code = code_facts()
 
       # Every mode the model runs in that isn't a control.
-      # This build speaks its newest revision and those before it back to
-      # the oldest, with the same handshake: the oldest is the model's
-      # '5', and any two of them are, with REVS, its '5' and '6'. Two of
+      # This build speaks its newest revision and the one before it, with
+      # the same handshake: the model's '5', and with REVS its '6'. Two of
       # its own pick the newest, and it is the one in T.
       [base | _] = code.revisions
-      assert code.revisions == Enum.to_list(base..code.revision)
+      assert code.revisions in [[base], [base, base + 1]]
       assert code.revision == List.last(code.revisions)
       assert code.transcript_revision == code.revision
       assert Handshake.revisions() == code.revisions
@@ -1127,7 +1126,7 @@ defmodule Tether.HandshakeModelTest do
           by_hand_server(@secret)
         )
 
-      assert [{:hello, <<5::32, 6::32, 7::32>>, _, _, _, _}, {:proof, _, _}] = frames.client
+      assert [{:hello, <<5::32, 6::32>>, _, _, _, _}, {:proof, _, _}] = frames.client
     end
   end
 
@@ -1312,34 +1311,33 @@ defmodule Tether.HandshakeModelTest do
         pair(
           <<>>,
           real_client(%{id: "c"}, secret: @secret),
-          real_server(%{}, secret: @secret, revisions: [8])
+          real_server(%{}, secret: @secret, revisions: [7])
         )
 
-      assert {:error, {:no_common_revision, [8], hint}} = client
-      assert {:refuse, {:refused, :handshake, <<8::32>>}, :handshake} = server
+      assert {:error, {:no_common_revision, [7], hint}} = client
+      assert {:refuse, {:refused, :handshake, <<7::32>>}, :handshake} = server
 
       assert hint ==
-               "no handshake revision in common: this side speaks 5, 6, 7, the server speaks 8. " <>
+               "no handshake revision in common: this side speaks 5, 6, the server speaks 7. " <>
                  "This side is the older: upgrade it, or the two will never connect."
     end
 
     test "the refusal's revisions are read as a list of them, or not at all" do
       for {said, expected} <- [
-            {<<8::32>>, :hint},
-            {Spec.pack(Enum.to_list(8..15)), :hint},
+            {<<7::32>>, :hint},
+            {Spec.pack(Enum.to_list(7..14)), :hint},
             {<<>>, :not_a_welcome},
-            {<<8::24>>, :not_a_welcome},
+            {<<7::24>>, :not_a_welcome},
             {<<0::32>>, :not_a_welcome},
-            {<<9::32, 8::32>>, :not_a_welcome},
+            {<<8::32, 7::32>>, :not_a_welcome},
             # One of this side's own is in it: it shares a revision, so
             # this is no refusal for sharing none.
             {<<5::32>>, :not_a_welcome},
             {<<6::32>>, :not_a_welcome},
-            {<<7::32>>, :not_a_welcome},
             {<<4::32, 5::32, 6::32>>, :not_a_welcome},
-            {Spec.pack(Enum.to_list(8..16)), :not_a_welcome},
+            {Spec.pack(Enum.to_list(7..15)), :not_a_welcome},
             {"upgrade at http://example.test/", :not_a_welcome},
-            {[8], :not_a_welcome}
+            {[7], :not_a_welcome}
           ] do
         {{client, _}, _} =
           pair(<<>>, real_client(%{id: "c"}, secret: @secret), fn transport ->
@@ -1348,7 +1346,7 @@ defmodule Tether.HandshakeModelTest do
           end)
 
         case expected do
-          :hint -> assert {:error, {:no_common_revision, [8 | _], "no handshake" <> _}} = client
+          :hint -> assert {:error, {:no_common_revision, [7 | _], "no handshake" <> _}} = client
           reason -> assert client == {:error, reason}, inspect(said)
         end
       end
@@ -1379,7 +1377,7 @@ defmodule Tether.HandshakeModelTest do
       assert {:ok, ready} = client
       assert {:ready, _, mac} = :erlang.binary_to_term(ready)
       assert is_binary(mac)
-      assert [{:welcome, 5, <<5::32, 6::32, 7::32>>, 1, _, _, _, _, _}, _ready] = frames.server
+      assert [{:welcome, 5, <<5::32, 6::32>>, 1, _, _, _, _, _}, _ready] = frames.server
 
       # Its own six fields are still read whole: one with bytes after
       # them, or with a field short, is no hello.
@@ -1579,7 +1577,7 @@ defmodule Tether.HandshakeModelTest do
           by_hand_server(@old)
         )
 
-      assert [{:hello, <<5::32, 6::32, 7::32>>, _, _, _, _}, {:proof, mac, bytes}] = frames.client
+      assert [{:hello, <<5::32, 6::32>>, _, _, _, _}, {:proof, mac, bytes}] = frames.client
       assert {%{id: "secret id"}, _, _} = :erlang.binary_to_term(bytes)
       assert is_binary(mac)
     end
@@ -1608,7 +1606,7 @@ defmodule Tether.HandshakeModelTest do
         )
 
       assert client == {:error, :server_not_proven}
-      assert [{:hello, <<5::32, 6::32, 7::32>>, _, _, _, _}] = frames.client
+      assert [{:hello, <<5::32, 6::32>>, _, _, _, _}] = frames.client
     end
 
     test "rotation_proof_agreement: a server takes a proof under its first secret only" do

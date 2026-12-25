@@ -116,6 +116,22 @@ defmodule Tether.StreamsTest do
       assert {:ok, %{room: 0}} = Streams.came(s, "1234")
     end
 
+    test "a window that came a byte at a time is held as the bytes it is" do
+      window = 100_000
+
+      stream =
+        Enum.reduce(1..window, Streams.stream(:deciding, :x, window, 0, 0), fn _, stream ->
+          {:ok, stream} = Streams.came(stream, "x")
+          stream
+        end)
+
+      # Its words here, and the one binary they point at.
+      assert :erts_debug.flat_size(stream) * 8 < 2_000
+      assert :binary.referenced_byte_size(stream.unread) <= 4 * window
+      assert {bytes, _, ^window} = Streams.take(stream)
+      assert IO.iodata_length(bytes) == window
+    end
+
     test "reading gives credit back once half the window is read" do
       s = Streams.stream(:deciding, :x, 10, 0, 0)
       {:ok, s} = Streams.came(s, "1234")

@@ -181,15 +181,15 @@ defmodule Tether.Handshake do
   #      `{:refuse, id, reason}`, `{:bytes, id, bytes}`, `{:credit, id,
   #      n}`, `{:end, id}` and `{:reset, id, reason}`. The handshake is
   #      revision 5's: only what may be said once it is done is new.
-  #   7: streams that outlive their connection (`Tether.Resume`): two
-  #      frames more, `{:keep, id, open, window, key, hello}` and
-  #      `{:resume, id, window, key, hello}`, each answered as an `:open`
-  #      is. The handshake is revision 5's still.
-  @revision 7
+  #   7: not spoken, and not to be used again. Builds of main spoke it for
+  #      a while before a release (two frames for streams that outlived
+  #      their connection). They speak 6 too, which is what they and this
+  #      build pick. The next is 8.
+  @revision 6
   # The revisions this build speaks, smallest first. A build that speaks
   # a newer one keeps the one before it here for as long as peers that
   # speak only that are running.
-  @revisions [5, 6, @revision]
+  @revisions [5, @revision]
   @any 0xFFFFFFFF
 
   # How many versions a side may say it speaks, how big one may be (what

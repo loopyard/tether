@@ -248,9 +248,7 @@ defmodule Tether.SecretsTest do
         )
 
       {:ok, s} = :gen_tcp.accept(fake, 2_000)
-
-      {:ok, {:hello, <<5::32, 6::32, 7::32>>, _, versions, <<1_048_576::32>>, _}} =
-        Wire.recv_term(s)
+      {:ok, {:hello, <<5::32, 6::32>>, _, versions, <<1_048_576::32>>, _}} = Wire.recv_term(s)
 
       welcome =
         {:welcome, 5, <<5::32>>, 1, versions, <<1_048_576::32>>, :erlang.term_to_binary(%{}),
